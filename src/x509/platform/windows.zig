@@ -7,18 +7,103 @@
 const std = @import("std");
 const x509_verifier = @import("../verifier.zig");
 
-const c = @cImport({
-    @cDefine("WIN32_LEAN_AND_MEAN", "1");
-    @cDefine("NOMINMAX", "1");
-    @cInclude("windows.h");
-    @cInclude("wincrypt.h");
-    @cInclude("wintrust.h");
-});
+const c = struct {
+    const BOOL = i32;
+    const DWORD = u32;
+    const LONG = i32;
+    const WCHAR = u16;
+    const PCCERT_CHAIN_CONTEXT = ?*anyopaque;
 
-const CERT_STORE_PROV_MEMORY: c.LPCSTR = @ptrFromInt(1);
-const CERT_CHAIN_POLICY_SSL: c.LPCSTR = @ptrFromInt(4);
-const AUTHTYPE_SERVER: c.DWORD = 0x00000002;
-const SECURITY_FLAG_IGNORE_CERT_CN_INVALID: c.DWORD = 0x00001000;
+    const CTL_USAGE = extern struct {
+        cUsageIdentifier: DWORD,
+        rgpszUsageIdentifier: ?*?[*:0]u8,
+    };
+    const CERT_USAGE_MATCH = extern struct {
+        dwType: DWORD,
+        Usage: CTL_USAGE,
+    };
+    const CERT_CHAIN_PARA = extern struct {
+        cbSize: DWORD,
+        RequestedUsage: CERT_USAGE_MATCH,
+    };
+    const CERT_CHAIN_POLICY_PARA = extern struct {
+        cbSize: DWORD,
+        dwFlags: DWORD,
+        pvExtraPolicyPara: ?*anyopaque,
+    };
+    const CERT_CHAIN_POLICY_STATUS = extern struct {
+        cbSize: DWORD,
+        dwError: DWORD,
+        lChainIndex: LONG,
+        lElementIndex: LONG,
+        pvExtraPolicyStatus: ?*anyopaque,
+    };
+    const SSL_EXTRA_CERT_CHAIN_POLICY_PARA = extern struct {
+        cbSize: DWORD,
+        dwAuthType: DWORD,
+        fdwChecks: DWORD,
+        pwszServerName: ?[*:0]u16,
+    };
+
+    const CERT_STORE_PROV_MEMORY: ?*const anyopaque = @ptrFromInt(2);
+    const CERT_CHAIN_POLICY_SSL: ?*const anyopaque = @ptrFromInt(4);
+    const AUTHTYPE_SERVER: DWORD = 0x00000002;
+    const SECURITY_FLAG_IGNORE_CERT_CN_INVALID: DWORD = 0x00001000;
+    const X509_ASN_ENCODING: DWORD = 0x00000001;
+    const PKCS_7_ASN_ENCODING: DWORD = 0x00010000;
+    const CERT_STORE_CREATE_NEW_FLAG: DWORD = 0x00002000;
+    const CERT_STORE_ADD_ALWAYS: DWORD = 4;
+
+    extern "crypt32" fn CertCreateCertificateContext(
+        dwCertEncodingType: DWORD,
+        pbCertEncoded: [*]const u8,
+        cbCertEncoded: DWORD,
+    ) callconv(.winapi) ?*anyopaque;
+    extern "crypt32" fn CertFreeCertificateContext(
+        pCertContext: ?*anyopaque,
+    ) callconv(.winapi) BOOL;
+    extern "crypt32" fn CertOpenStore(
+        lpszStoreProvider: ?*const anyopaque,
+        dwEncodingType: DWORD,
+        hCryptProv: usize,
+        dwFlags: DWORD,
+        pvPara: ?*const anyopaque,
+    ) callconv(.winapi) ?*anyopaque;
+    extern "crypt32" fn CertCloseStore(
+        hCertStore: ?*anyopaque,
+        dwFlags: DWORD,
+    ) callconv(.winapi) BOOL;
+    extern "crypt32" fn CertAddCertificateContextToStore(
+        hCertStore: ?*anyopaque,
+        pCertContext: ?*anyopaque,
+        dwAddDisposition: DWORD,
+        ppStoreContext: ?*?*anyopaque,
+    ) callconv(.winapi) BOOL;
+    extern "crypt32" fn CertGetCertificateChain(
+        hChainEngine: ?*anyopaque,
+        pCertContext: ?*anyopaque,
+        pTime: ?*const anyopaque,
+        hAdditionalStore: ?*anyopaque,
+        pChainPara: *const CERT_CHAIN_PARA,
+        dwFlags: DWORD,
+        pvReserved: ?*anyopaque,
+        ppChainContext: *?*anyopaque,
+    ) callconv(.winapi) BOOL;
+    extern "crypt32" fn CertFreeCertificateChain(
+        pChainContext: ?*anyopaque,
+    ) callconv(.winapi) void;
+    extern "crypt32" fn CertVerifyCertificateChainPolicy(
+        pszPolicyOID: ?*const anyopaque,
+        pChainContext: ?*anyopaque,
+        pPolicyPara: *const CERT_CHAIN_POLICY_PARA,
+        pPolicyStatus: *CERT_CHAIN_POLICY_STATUS,
+    ) callconv(.winapi) BOOL;
+};
+
+const CERT_STORE_PROV_MEMORY = c.CERT_STORE_PROV_MEMORY;
+const CERT_CHAIN_POLICY_SSL = c.CERT_CHAIN_POLICY_SSL;
+const AUTHTYPE_SERVER = c.AUTHTYPE_SERVER;
+const SECURITY_FLAG_IGNORE_CERT_CN_INVALID = c.SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
 
 pub const Options = struct {
     verify_host: bool = true,
@@ -126,7 +211,7 @@ pub const Verifier = struct {
 
         var ssl_para: c.SSL_EXTRA_CERT_CHAIN_POLICY_PARA =
             std.mem.zeroes(c.SSL_EXTRA_CERT_CHAIN_POLICY_PARA);
-        ssl_para.unnamed_0.cbSize = @sizeOf(c.SSL_EXTRA_CERT_CHAIN_POLICY_PARA);
+        ssl_para.cbSize = @sizeOf(c.SSL_EXTRA_CERT_CHAIN_POLICY_PARA);
         ssl_para.dwAuthType = AUTHTYPE_SERVER;
         if (self.verify_host) {
             ssl_para.pwszServerName = server_name.?.ptr;
