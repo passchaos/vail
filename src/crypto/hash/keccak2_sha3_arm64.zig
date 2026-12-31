@@ -21,9 +21,3 @@ extern fn vailKeccakF1600x2Sha3Arm64(
     states: *[50]u64,
     constants: *const [24]u64,
 ) callconv(.c) void;
-
-const asm_source = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("keccak2_sha3_arm64.S")) else "";
-
-comptime {
-    if (enabled and !asm_compat.external) asm (asm_source);
-}

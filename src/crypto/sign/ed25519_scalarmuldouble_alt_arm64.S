@@ -108,8 +108,8 @@ vailEd25519ScalarMulDoubleAltArm64:
         mov x19, #252
         ldr x0, [sp, #(1*32)+24]
         lsr x20, x0, #60
-        adrp x14, edwards25519_scalarmuldouble_alt_constant@PAGE
-        add x14, x14, edwards25519_scalarmuldouble_alt_constant@PAGEOFF
+        adrp x14, edwards25519_scalarmuldouble_alt_constant
+        add x14, x14, :lo12:edwards25519_scalarmuldouble_alt_constant
         mov x0, #1
         mov x1, xzr
         mov x2, xzr
@@ -538,8 +538,8 @@ Ledwards25519_scalarmuldouble_alt_loop:
         subs x20, x0, #8
         cneg x20, x20, cc
         csetm x21, cc
-        adrp x14, edwards25519_scalarmuldouble_alt_constant@PAGE
-        add x14, x14, edwards25519_scalarmuldouble_alt_constant@PAGEOFF
+        adrp x14, edwards25519_scalarmuldouble_alt_constant
+        add x14, x14, :lo12:edwards25519_scalarmuldouble_alt_constant
         mov x0, #1
         mov x1, xzr
         mov x2, xzr

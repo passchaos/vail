@@ -37,9 +37,3 @@ extern fn vailP256ScalarInvertPublicArm64(
     input: *const [4]u64,
     modulus: *const [4]u64,
 ) callconv(.c) c_int;
-
-const asm_source = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("p256_scalar_inv_arm64.S")) else "";
-
-comptime {
-    if (enabled and !asm_compat.external) asm (asm_source);
-}

@@ -6,8 +6,7 @@
 const builtin = @import("builtin");
 const asm_compat = @import("../asm_compat.zig");
 
-pub const enabled = builtin.object_format == .macho and
-    builtin.cpu.arch == .aarch64 and
+pub const enabled = asm_compat.arm64_native and
     (builtin.mode == .ReleaseFast or builtin.mode == .ReleaseSafe);
 
 pub fn scalarMult(

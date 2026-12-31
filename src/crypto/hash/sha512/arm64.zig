@@ -16,7 +16,7 @@ else
     true;
 
 pub const enabled = asm_compat.arm64_native and
-    builtin.mode != .Debug and
+    (builtin.mode == .ReleaseFast or builtin.mode == .ReleaseSafe) and
     builtin.zig_backend != .stage2_c and
     has_sha512;
 
@@ -49,12 +49,6 @@ extern fn vailSha512BlockDataOrderArm64(
     blocks: [*]const u8,
     block_count: usize,
 ) callconv(.c) void;
-
-const asm_source = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("arm64.S")) else "";
-
-comptime {
-    if (enabled and !asm_compat.external) asm (asm_source);
-}
 
 const round_constants = [80]u64{
     0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,

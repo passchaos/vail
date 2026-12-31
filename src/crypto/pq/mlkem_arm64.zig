@@ -191,29 +191,3 @@ extern fn vailMlKemBasemulK4Arm64(
     b: *align(32) const [1024]i16,
     cache: *align(32) const [512]i16,
 ) callconv(.c) void;
-
-const poly_reduce_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("mlkem/poly_reduce_arm64.S")) else "";
-const poly_tomont_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("mlkem/poly_tomont_arm64.S")) else "";
-const poly_tobytes_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("mlkem/poly_tobytes_arm64.S")) else "";
-const rej_uniform_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("mlkem/rej_uniform_arm64.S")) else "";
-const ntt_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("mlkem/ntt_arm64.S")) else "";
-const intt_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("mlkem/intt_arm64.S")) else "";
-const mulcache_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("mlkem/poly_mulcache_compute_arm64.S")) else "";
-const basemul_k2_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("mlkem/polyvec_basemul_acc_montgomery_cached_k2_arm64.S")) else "";
-const basemul_k3_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("mlkem/polyvec_basemul_acc_montgomery_cached_k3_arm64.S")) else "";
-const basemul_k4_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("mlkem/polyvec_basemul_acc_montgomery_cached_k4_arm64.S")) else "";
-
-comptime {
-    if (enabled and !asm_compat.external) {
-        asm (poly_reduce_asm);
-        asm (poly_tomont_asm);
-        asm (poly_tobytes_asm);
-        asm (rej_uniform_asm);
-        asm (ntt_asm);
-        asm (intt_asm);
-        asm (mulcache_asm);
-        asm (basemul_k2_asm);
-        asm (basemul_k3_asm);
-        asm (basemul_k4_asm);
-    }
-}

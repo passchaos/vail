@@ -6,12 +6,11 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const asm_compat = @import("../asm_compat.zig");
 
-pub const enabled = builtin.object_format == .macho and
-    builtin.cpu.arch == .aarch64 and
+pub const enabled = asm_compat.arm64_native and
     builtin.cpu.has(.aarch64, .neon) and
-    builtin.mode != .Debug and
-    builtin.mode != .ReleaseSmall;
+    (builtin.mode == .ReleaseFast or builtin.mode == .ReleaseSafe);
 
 /// Input block shared with the kernels. The computed tag is written to the
 /// first 16 bytes, which overlap `key` as in the C union.

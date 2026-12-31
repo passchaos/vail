@@ -41,9 +41,3 @@ extern fn vailP256ScalarMontSqrArm64(
     a: *const [4]u64,
     rep: u64,
 ) callconv(.c) void;
-
-const asm_source = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("p256_scalar_mont_arm64.S")) else "";
-
-comptime {
-    if (enabled and !asm_compat.external) asm (asm_source);
-}

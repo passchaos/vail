@@ -25,9 +25,3 @@ extern fn vailP384JacobianScalarMulArm64(
     scalar: *const [6]u64,
     point: *const [18]u64,
 ) callconv(.c) void;
-
-const asm_source = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("p384_scalarmul_arm64.S")) else "";
-
-comptime {
-    if (enabled and !asm_compat.external) asm (asm_source);
-}

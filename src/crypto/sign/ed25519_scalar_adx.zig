@@ -90,13 +90,6 @@ extern fn vailEd25519ScalarMulAddArm64(
     addend: *align(1) const [4]u64,
 ) callconv(.c) void;
 
-comptime {
-    if (arm64_enabled and !asm_compat.external) {
-        asm (@embedFile("bignum_mod_n25519_arm64.S"));
-        asm (@embedFile("bignum_madd_n25519_arm64.S"));
-    }
-}
-
 test "Ed25519 ADX scalar operations match Zig std" {
     var state: u64 = 0x243f_6a88_85a3_08d3;
     for (0..4096) |_| {

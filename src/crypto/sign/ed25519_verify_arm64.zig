@@ -68,13 +68,3 @@ extern fn vailEd25519ScalarMulDoubleAltArm64(
     point: *const [8]u64,
     bscalar: *const [4]u64,
 ) callconv(.c) void;
-
-const verify_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("ed25519_verify_arm64.S")) else "";
-const epdouble_asm = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("ed25519_epdouble_arm64.S")) else "";
-
-comptime {
-    if (enabled and !asm_compat.external) {
-        asm (verify_asm);
-        asm (epdouble_asm);
-    }
-}

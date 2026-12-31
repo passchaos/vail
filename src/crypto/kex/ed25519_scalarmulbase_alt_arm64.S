@@ -48,8 +48,8 @@ vailEd25519ScalarMulBaseAltArm64:
         tst x13, #0x0800000000000000
         bic x13, x13, #0x0800000000000000
         stp x12, x13, [sp, #(0*32)+16]
-        adrp x19, edwards25519_scalarmulbase_alt_constant@PAGE
-        add x19, x19, edwards25519_scalarmulbase_alt_constant@PAGEOFF
+        adrp x19, edwards25519_scalarmulbase_alt_constant
+        add x19, x19, :lo12:edwards25519_scalarmulbase_alt_constant
         ldp x0, x1, [x19]
         ldp x2, x3, [x19, #96]
         csel x0, x0, x2, eq

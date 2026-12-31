@@ -61,9 +61,3 @@ extern fn vailBnMulMontArm64(
     n0: *const u64,
     num: usize,
 ) callconv(.c) c_int;
-
-const asm_source = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("armv8_mont_arm64.S")) else "";
-
-comptime {
-    if (enabled and !asm_compat.external) asm (asm_source);
-}

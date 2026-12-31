@@ -27,9 +27,3 @@ extern fn vailX25519BaseArm64(
     output: *[32]u8,
     scalar: *const [32]u8,
 ) callconv(.c) void;
-
-const asm_source = if (enabled and !asm_compat.external) asm_compat.slice(@embedFile("x25519_base_arm64.S")) else "";
-
-comptime {
-    if (enabled and !asm_compat.external) asm (asm_source);
-}

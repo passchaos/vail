@@ -1,7 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const mldsa_benchmarks = @import("build_support/mldsa_benchmarks.zig");
-const mlkem_benchmarks = @import("build_support/mlkem_benchmarks.zig");
 const benches = @import("build_support/benches.zig");
 const interop = @import("build_support/interop.zig");
 const macho_asm = @import("build_support/macho_asm.zig");
@@ -56,20 +54,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "vort", .module = vort }},
     });
-    switch (target.result.os.tag) {
-        .macos => {
-            vail.link_libc = true;
-            vail.linkFramework("Security", .{});
-            vail.linkFramework("CoreFoundation", .{});
-        },
-        .windows => {
-            vail.link_libc = true;
-            vail.linkSystemLibrary("crypt32", .{});
-            vail.linkSystemLibrary("wintrust", .{});
-        },
-        else => {},
-    }
-    addArm64Asm(b, vail, target);
+    configurePlatformLinking(vail, target);
+    addArm64Asm(b, vail, target, optimize);
     _ = b.addModule("vail_sm", .{
         .root_source_file = b.path("src/crypto/sm.zig"),
         .target = target,
@@ -154,13 +140,16 @@ pub fn build(b: *std.Build) void {
         .{ .name = "quic", .path = "src/test_layer_quic.zig" },
     };
     for (layer_tests) |layer| {
+        const layer_module = b.createModule(.{
+            .root_source_file = b.path(layer.path),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "vort", .module = vort }},
+        });
+        configurePlatformLinking(layer_module, target);
+        addArm64Asm(b, layer_module, target, optimize);
         const layer_tests_artifact = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(layer.path),
-                .target = target,
-                .optimize = optimize,
-                .imports = &.{.{ .name = "vort", .module = vort }},
-            }),
+            .root_module = layer_module,
         });
         const run_layer_tests = b.addRunArtifact(layer_tests_artifact);
         const layer_step = b.step(
@@ -347,27 +336,40 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(examples_step);
 }
 
-/// ARM64 assembly snapshots assembled as Mach-O objects on macOS.
+fn configurePlatformLinking(
+    module: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+) void {
+    switch (target.result.os.tag) {
+        .macos => {
+            module.link_libc = true;
+            module.linkFramework("Security", .{});
+            module.linkFramework("CoreFoundation", .{});
+        },
+        .windows => {
+            module.link_libc = true;
+            module.linkSystemLibrary("crypt32", .{});
+        },
+        else => {},
+    }
+}
+
+/// ARM64 assembly snapshots assembled as separate object files on Linux and
+/// macOS when ReleaseSafe/ReleaseFast builds enable ARM64 kernels.
 const arm64_asm_paths = [_][]const u8{
-    "src/crypto/ec/p256_field_arm64.S",
     "src/crypto/ec/p256_field_mul_alt_arm64.S",
     "src/crypto/ec/p256_field_square_alt_arm64.S",
-    "src/crypto/ec/p256_point_double_arm64.S",
     "src/crypto/ec/p256_point_double_alt_arm64.S",
-    "src/crypto/ec/p256_point_mixed_add_arm64.S",
     "src/crypto/ec/p256_point_mixed_add_alt_arm64.S",
     "src/crypto/ec/p256_scalar_inv_arm64.S",
     "src/crypto/ec/p256_scalar_mont_arm64.S",
-    "src/crypto/ec/p256_scalarmulbase_arm64.S",
     "src/crypto/ec/p256_scalarmulbase_alt_arm64.S",
-    "src/crypto/ec/p256_montjscalarmul_arm64.S",
     "src/crypto/ec/p256_montjscalarmul_alt_arm64.S",
     "src/crypto/ec/p384_montinv_arm64.S",
     "src/crypto/ec/p384_montjadd_arm64.S",
     "src/crypto/ec/p384_montjdouble_arm64.S",
     "src/crypto/ec/p384_montjmixadd_arm64.S",
     "src/crypto/ec/p384_scalarmul_arm64.S",
-    "src/crypto/hash/keccak4_arm64.S",
     "src/crypto/hash/keccak2_sha3_arm64.S",
     "src/crypto/hash/keccak_sha3_arm64.S",
     "src/crypto/aead/aes_gcm_8x_arm64.S",
@@ -376,13 +378,10 @@ const arm64_asm_paths = [_][]const u8{
     "src/crypto/aead/chacha20_poly1305_arm64.S",
     "src/crypto/hash/keccak_arm64.S",
     "src/crypto/hash/sha512/arm64.S",
-    "src/crypto/kex/ed25519_base_arm64.S",
     "src/crypto/kex/ed25519_scalarmulbase_alt_arm64.S",
     "src/crypto/kex/x25519_arm64.S",
     "src/crypto/kex/x25519_base_arm64.S",
-    "src/crypto/pq/mldsa/caddq_arm64.S",
     "src/crypto/pq/mldsa/chknorm_arm64.S",
-    "src/crypto/pq/mldsa/decompose_32_arm64.S",
     "src/crypto/pq/mldsa/decompose_88_arm64.S",
     "src/crypto/pq/mldsa/intt_arm64.S",
     "src/crypto/pq/mldsa/ntt_arm64.S",
@@ -415,37 +414,48 @@ const arm64_asm_paths = [_][]const u8{
     "src/crypto/sign/ed25519_verify_arm64.S",
 };
 
-/// On aarch64-macos, adapt the ELF assembly snapshots and add them to the
-/// module as separate objects. This keeps the kernels out of inline `asm()`
-/// and avoids the compiler's large-module codegen path.
+/// Assemble the ARM64 snapshots as separate objects on aarch64-linux and
+/// aarch64-macos when optimized ARM64 kernels are active. Keeping them out of
+/// Zig inline `asm()` avoids comptime buffer copies and ensures both platforms
+/// link the exact same symbol set.
 fn addArm64Asm(
     b: *std.Build,
     module: *std.Build.Module,
     target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
 ) void {
-    if (target.result.cpu.arch != .aarch64 or
-        target.result.os.tag != .macos)
-    {
-        return;
-    }
-    const generated = b.addWriteFiles();
-    for (arm64_asm_paths, 0..) |path, index| {
-        // Resolve against the Vail package root, not the dependent project's
-        // working directory. Path dependencies build with the consumer's cwd.
-        const source = b.build_root.handle.readFileAlloc(
-            b.graph.io,
-            path,
-            b.allocator,
-            .limited(8 * 1024 * 1024),
-        ) catch @panic("failed to read ARM64 assembly snapshot");
-        const transformed = macho_asm.transform(b.allocator, source) catch
-            @panic("failed to adapt ARM64 assembly snapshot");
-        var name_buffer: [256]u8 = undefined;
-        const name = std.fmt.bufPrint(
-            &name_buffer,
-            "macho_{d}_{s}",
-            .{ index, std.fs.path.basename(path) },
-        ) catch @panic("ARM64 assembly name too long");
-        module.addAssemblyFile(generated.add(name, transformed));
+    if (target.result.cpu.arch != .aarch64) return;
+    if (optimize != .ReleaseFast and optimize != .ReleaseSafe) return;
+
+    switch (target.result.os.tag) {
+        .linux => {
+            for (arm64_asm_paths) |path| {
+                module.addAssemblyFile(b.path(path));
+            }
+        },
+        .macos => {
+            const generated = b.addWriteFiles();
+            for (arm64_asm_paths, 0..) |path, index| {
+                // Resolve against the Vail package root, not the dependent
+                // project's working directory. Path dependencies build with the
+                // consumer's cwd.
+                const source = b.build_root.handle.readFileAlloc(
+                    b.graph.io,
+                    path,
+                    b.allocator,
+                    .limited(8 * 1024 * 1024),
+                ) catch @panic("failed to read ARM64 assembly snapshot");
+                const transformed = macho_asm.transform(b.allocator, source) catch
+                    @panic("failed to adapt ARM64 assembly snapshot");
+                var name_buffer: [256]u8 = undefined;
+                const name = std.fmt.bufPrint(
+                    &name_buffer,
+                    "macho_{d}_{s}",
+                    .{ index, std.fs.path.basename(path) },
+                ) catch @panic("ARM64 assembly name too long");
+                module.addAssemblyFile(generated.add(name, transformed));
+            }
+        },
+        else => {},
     }
 }

@@ -10,8 +10,7 @@ const builtin = @import("builtin");
 const asm_compat = @import("../asm_compat.zig");
 const table_values = @import("p256_tables.zig");
 
-pub const enabled = builtin.object_format == .macho and
-    builtin.cpu.arch == .aarch64 and
+pub const enabled = asm_compat.arm64_native and
     (builtin.mode == .ReleaseFast or builtin.mode == .ReleaseSafe);
 
 pub fn scalarMultBase(output: *[8]u64, scalar: *const [4]u64) void {
