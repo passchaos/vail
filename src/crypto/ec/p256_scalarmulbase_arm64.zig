@@ -21,7 +21,7 @@ pub fn scalarMultBase(output: *[8]u64, scalar: *const [4]u64) void {
         output,
         scalar,
         4,
-        &table_values.base_scalarmul_4,
+        table_values.base_scalarmul_4,
     );
 }
 

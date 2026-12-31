@@ -175,7 +175,7 @@ fn mulEdwardsBaseExtended(scalar: *const [33]u8) Edwards25519 {
         initial_digit |= @as(usize, bit) << column;
     }
 
-    var result = selectInitial(&table_values.initial, initial_digit);
+    var result = selectInitial(table_values.initial, initial_digit);
     inline for (1..comb_groups) |group| {
         const digit = combDigit(scalar, window, group);
         result = addCached(

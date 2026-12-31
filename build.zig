@@ -255,12 +255,6 @@ pub fn build(b: *std.Build) void {
         "bench/rustls_min_client/target",
         "bench/rustls_min_server/target",
         "archive_crypto/.zig-cache",
-        "src/crypto/ec/p256_tables.zig",
-        "src/crypto/ec/p384_tables.zig",
-        "src/crypto/sign/ed25519_base_table.zig",
-        "src/crypto/sign/ed25519_verify_table.zig",
-        "src/crypto/sign/ed25519_tables.zig",
-        "src/crypto/kex/x25519_public_tables.zig",
         "src/x509/stringprep_data.zig",
     };
     const fmt = b.addFmt(.{
@@ -297,6 +291,23 @@ pub fn build(b: *std.Build) void {
     );
     check_generated_step.dependOn(&run_check_generated.step);
     check_step.dependOn(check_generated_step);
+
+    const generate_p521_tables = b.addExecutable(.{
+        .name = "vail-generate-p521-tables",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/generate_p521_tables.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "vail", .module = vail }},
+        }),
+    });
+    const run_generate_p521_tables = b.addRunArtifact(generate_p521_tables);
+    run_generate_p521_tables.setCwd(b.path("."));
+    const generate_p521_step = b.step(
+        "generate-p521-tables",
+        "Regenerate src/crypto/ec/p521_tables.bin",
+    );
+    generate_p521_step.dependOn(&run_generate_p521_tables.step);
 
     const check_docs = b.addExecutable(.{
         .name = "vail-check-docs",

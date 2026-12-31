@@ -102,10 +102,7 @@ const SecretAffinePoint = struct {
     identity: u1,
 };
 
-const SecretBaseTable = struct {
-    x: [scalar_limb_count][secret_window_entries]u64,
-    y: [scalar_limb_count][secret_window_entries]u64,
-};
+const SecretBaseTable = table_data.SecretBaseTable;
 
 pub const KeyAgreementError = error{
     InvalidSecretKey,
@@ -989,25 +986,31 @@ fn wnafSparse(comptime width: usize, scalar: [48]u8) Wnaf(width) {
 
 fn signedWnafPoint(
     comptime entries: usize,
-    table: *const [entries]AffinePoint,
+    table: *const [entries][2][6]u64,
     digit: i16,
 ) AffinePoint {
     const magnitude: usize = @intCast(if (digit < 0) -digit else digit);
-    var point = table[(magnitude - 1) / 2];
-    if (digit < 0) point = point.neg();
-    return point;
+    const entry = table[(magnitude - 1) / 2];
+    const y: Fe = .{ .limbs = entry[1] };
+    return .{
+        .x = .{ .limbs = entry[0] },
+        .y = if (digit < 0) y.neg() else y,
+    };
 }
 
 fn addSignedWnafAffineIncomplete(
     point: *JacobianPoint,
     comptime entries: usize,
-    table: *const [entries]AffinePoint,
+    table: *const [entries][2][6]u64,
     digit: i16,
 ) bool {
     const magnitude: usize = @intCast(if (digit < 0) -digit else digit);
     const selected = &table[(magnitude - 1) / 2];
-    if (digit > 0) return point.addMixedAssignIncomplete(selected);
-    var negated = selected.neg();
+    if (digit > 0) return point.addMixedAssignIncomplete(@ptrCast(selected));
+    var negated = AffinePoint{
+        .x = .{ .limbs = selected[0] },
+        .y = (Fe{ .limbs = selected[1] }).neg(),
+    };
     return point.addMixedAssignIncomplete(&negated);
 }
 
@@ -1039,7 +1042,7 @@ fn doubleScalarMul(
         base_index -= 1;
         result = JacobianPoint.fromAffine(signedWnafPoint(
             base_wnaf_entries,
-            &base_wnaf_table,
+            table_data.base_wnaf_10,
             base_wnaf.entries[base_index].digit,
         ));
     }
@@ -1081,13 +1084,13 @@ fn doubleScalarMul(
                 exceptional = addSignedWnafAffineIncomplete(
                     &result,
                     base_wnaf_entries,
-                    &base_wnaf_table,
+                    table_data.base_wnaf_10,
                     base_wnaf.entries[base_index].digit,
                 ) or exceptional;
             } else {
                 result = result.addMixed(signedWnafPoint(
                     base_wnaf_entries,
-                    &base_wnaf_table,
+                    table_data.base_wnaf_10,
                     base_wnaf.entries[base_index].digit,
                 ));
             }
@@ -1164,27 +1167,7 @@ fn jacobianXMatchesR(point: JacobianPoint, r: Scalar) bool {
     return point.x.equivalent(lifted.mul(z_squared));
 }
 
-const base_wnaf_table = blk: {
-    var points: [base_wnaf_entries]AffinePoint = undefined;
-    for (0..base_wnaf_entries) |index| {
-        points[index] = .{
-            .x = .{ .limbs = table_data.base_wnaf_10[0][index] },
-            .y = .{ .limbs = table_data.base_wnaf_10[1][index] },
-        };
-    }
-    break :blk points;
-};
-
-const secret_base_tables = blk: {
-    var tables: [secret_comb_tables]SecretBaseTable = undefined;
-    for (0..secret_comb_tables) |group| {
-        tables[group] = .{
-            .x = table_data.base_comb_4x6[group][0],
-            .y = table_data.base_comb_4x6[group][1],
-        };
-    }
-    break :blk tables;
-};
+const secret_base_tables = table_data.base_comb_4x6;
 
 test "P-384 constant-time base multiplication matches Zig std" {
     const fixed = [_]ScalarLimbs{

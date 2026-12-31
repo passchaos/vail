@@ -24,7 +24,7 @@ pub const Result = struct {
 pub fn scalarMultBase(scalar: *const [32]u8) Result {
     if (comptime !enabled) @compileError("ADX Ed25519 is unavailable");
     var coordinates: [8]u64 = undefined;
-    vailEd25519BaseAdx(&coordinates, scalar, &base_table.table);
+    vailEd25519BaseAdx(&coordinates, scalar, base_table.table);
     const encoded = encodeCoordinates(&coordinates);
     return .{
         .encoded = encoded,
@@ -38,7 +38,7 @@ pub fn scalarMultBase(scalar: *const [32]u8) Result {
 pub fn scalarMultBaseNonZero(scalar: *const [32]u8) [32]u8 {
     if (comptime !enabled) @compileError("ADX Ed25519 is unavailable");
     var coordinates: [8]u64 = undefined;
-    vailEd25519BaseAdx(&coordinates, scalar, &base_table.table);
+    vailEd25519BaseAdx(&coordinates, scalar, base_table.table);
     return encodeCoordinates(&coordinates);
 }
 

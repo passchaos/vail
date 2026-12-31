@@ -1,4 +1,5 @@
-//! Regenerates the fixed-generator tables used by `src/crypto/ec/p256.zig`.
+//! Regenerates the binary fixed-generator tables loaded by
+//! `src/crypto/ec/p256_tables.zig`.
 
 const std = @import("std");
 
@@ -17,20 +18,36 @@ const ecdh_blocks = (257 + ecdh_block_size - 1) / ecdh_block_size;
 const ecdh_entries_per_block = 1 << (ecdh_block_size - 1);
 const ecdh_entries = ecdh_blocks * ecdh_entries_per_block;
 
+const SecretBaseTable = extern struct {
+    x: [4][secret_comb_entries]u64,
+    y: [4][secret_comb_entries]u64,
+};
+
+const Layout = extern struct {
+    base_wnaf_10: [table_entries][2][4]u64,
+    base_comb_4x8: [comb_groups][comb_entries][2][4]u64,
+    base_comb_4x6: [comb_groups]SecretBaseTable,
+    base_scalarmul_4: [520][8]u64,
+    base_ecdh_block6: [ecdh_entries][8]u64 align(64),
+};
+
 pub fn main(init: std.process.Init) !void {
-    var coordinates: [2][table_entries][4]u64 = undefined;
+    const allocator = std.heap.page_allocator;
+    const layout = try allocator.create(Layout);
+    defer allocator.destroy(layout);
+
     for (0..table_entries) |index| {
         var scalar = [_]u8{0} ** 32;
         std.mem.writeInt(u16, scalar[0..2], @intCast(2 * index + 1), .little);
         const point = try P256.basePoint.mulPublic(scalar, .little);
         const affine = point.affineCoordinates();
-        coordinates[0][index] = affine.x.limbs;
-        coordinates[1][index] = affine.y.limbs;
+        layout.base_wnaf_10[index][0] = affine.x.limbs;
+        layout.base_wnaf_10[index][1] = affine.y.limbs;
     }
-    var comb: [comb_groups][2][comb_entries][4]u64 = undefined;
+
     for (0..comb_groups) |group| {
-        comb[group][0][0] = P256.Fe.zero.limbs;
-        comb[group][1][0] = P256.Fe.one.limbs;
+        layout.base_comb_4x8[group][0][0] = P256.Fe.zero.limbs;
+        layout.base_comb_4x8[group][0][1] = P256.Fe.one.limbs;
         for (1..comb_entries) |index| {
             var scalar = [_]u8{0} ** 32;
             for (0..comb_width) |column| {
@@ -44,11 +61,11 @@ pub fn main(init: std.process.Init) !void {
             }
             const point = try P256.basePoint.mulPublic(scalar, .little);
             const affine = point.affineCoordinates();
-            comb[group][0][index] = affine.x.limbs;
-            comb[group][1][index] = affine.y.limbs;
+            layout.base_comb_4x8[group][index][0] = affine.x.limbs;
+            layout.base_comb_4x8[group][index][1] = affine.y.limbs;
         }
     }
-    var secret_comb: [comb_groups][2][4][secret_comb_entries]u64 = undefined;
+
     for (0..comb_groups) |group| {
         for (0..secret_comb_entries) |index| {
             // Entry zero is the same harmless dummy as entry one; the secret
@@ -70,12 +87,12 @@ pub fn main(init: std.process.Init) !void {
             const point = try P256.basePoint.mulPublic(scalar, .little);
             const affine = point.affineCoordinates();
             for (0..4) |limb| {
-                secret_comb[group][0][limb][index] = affine.x.limbs[limb];
-                secret_comb[group][1][limb][index] = affine.y.limbs[limb];
+                layout.base_comb_4x6[group].x[limb][index] = affine.x.limbs[limb];
+                layout.base_comb_4x6[group].y[limb][index] = affine.y.limbs[limb];
             }
         }
     }
-    var scalarmul: [520][8]u64 = undefined;
+
     for (0..64) |block| {
         for (1..9) |multiple| {
             const value: u256 = @as(u256, multiple) << @intCast(4 * block);
@@ -84,8 +101,8 @@ pub fn main(init: std.process.Init) !void {
             const point = try P256.basePoint.mulPublic(scalar, .little);
             const affine = point.affineCoordinates();
             const entry = 8 * block + (multiple - 1);
-            scalarmul[entry][0..4].* = affine.x.limbs;
-            scalarmul[entry][4..8].* = affine.y.limbs;
+            layout.base_scalarmul_4[entry][0..4].* = affine.x.limbs;
+            layout.base_scalarmul_4[entry][4..8].* = affine.y.limbs;
         }
     }
     // The kernel's loop covers blocksize * block <= 256, so the 65th block
@@ -99,10 +116,10 @@ pub fn main(init: std.process.Init) !void {
         const point = try base256.mulPublic(scalar, .little);
         const affine = point.affineCoordinates();
         const entry = 512 + (multiple - 1);
-        scalarmul[entry][0..4].* = affine.x.limbs;
-        scalarmul[entry][4..8].* = affine.y.limbs;
+        layout.base_scalarmul_4[entry][0..4].* = affine.x.limbs;
+        layout.base_scalarmul_4[entry][4..8].* = affine.y.limbs;
     }
-    var ecdh: [ecdh_entries][8]u64 = undefined;
+
     var block_point = P256.basePoint;
     for (0..ecdh_blocks) |block| {
         for (0..ecdh_entries_per_block) |entry| {
@@ -111,88 +128,30 @@ pub fn main(init: std.process.Init) !void {
             const point = try block_point.mulPublic(scalar, .little);
             const affine = point.affineCoordinates();
             const index = block * ecdh_entries_per_block + entry;
-            ecdh[index][0..4].* = affine.x.limbs;
-            ecdh[index][4..8].* = affine.y.limbs;
+            layout.base_ecdh_block6[index][0..4].* = affine.x.limbs;
+            layout.base_ecdh_block6[index][4..8].* = affine.y.limbs;
         }
         if (block + 1 != ecdh_blocks) {
             for (0..ecdh_block_size) |_| block_point = block_point.dbl();
         }
     }
 
-    const file = try std.Io.Dir.cwd().createFile(
-        init.io,
-        "src/crypto/ec/p256_tables.zig",
-        .{},
-    );
-    defer file.close(init.io);
+    try writeLittleEndianWords(init.io, "src/crypto/ec/p256_tables.bin", layout);
+}
+
+fn writeLittleEndianWords(io: std.Io, path: []const u8, layout: *const Layout) !void {
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
     var buffer: [16 * 1024]u8 = undefined;
-    var file_writer = file.writer(init.io, &buffer);
+    var file_writer = file.writer(io, &buffer);
     const writer = &file_writer.interface;
-    try writer.writeAll(
-        "//! Generated by `tools/generate_p256_tables.zig`; do not edit.\n\n" ++
-            "pub const base_wnaf_10: [2][256][4]u64 = .{\n",
-    );
-    for (coordinates) |coordinate| {
-        try writer.writeAll("    .{\n");
-        for (coordinate) |limbs| {
-            try writer.writeAll("        .{\n");
-            for (limbs) |limb| try writer.print("            {d},\n", .{limb});
-            try writer.writeAll("        },\n");
-        }
-        try writer.writeAll("    },\n");
+
+    const words: [*]const u64 = @ptrCast(@alignCast(layout));
+    const word_count = @sizeOf(Layout) / @sizeOf(u64);
+    for (0..word_count) |index| {
+        var encoded: [8]u8 = undefined;
+        std.mem.writeInt(u64, &encoded, words[index], .little);
+        try writer.writeAll(&encoded);
     }
-    try writer.writeAll("};\n");
-    try writer.writeByte('\n');
-    try writer.writeAll("pub const base_comb_4x8: [4][2][256][4]u64 = .{\n");
-    for (comb) |group| {
-        try writer.writeAll("    .{\n");
-        for (group) |coordinate| {
-            try writer.writeAll("        .{\n");
-            for (coordinate) |limbs| {
-                try writer.writeAll("            .{\n");
-                for (limbs) |limb| {
-                    try writer.print("                {d},\n", .{limb});
-                }
-                try writer.writeAll("            },\n");
-            }
-            try writer.writeAll("        },\n");
-        }
-        try writer.writeAll("    },\n");
-    }
-    try writer.writeAll("};\n");
-    try writer.writeByte('\n');
-    try writer.writeAll("pub const base_comb_4x6: [4][2][4][64]u64 = .{\n");
-    for (secret_comb) |group| {
-        try writer.writeAll("    .{\n");
-        for (group) |coordinate| {
-            try writer.writeAll("        .{\n");
-            for (coordinate) |entries| {
-                try writer.writeAll("            .{");
-                for (entries) |value| try writer.print(" {d},", .{value});
-                try writer.writeAll(" },\n");
-            }
-            try writer.writeAll("        },\n");
-        }
-        try writer.writeAll("    },\n");
-    }
-    try writer.writeAll("};\n");
-    try writer.writeByte('\n');
-    try writer.writeAll("pub const base_scalarmul_4: [520][8]u64 = .{\n");
-    for (scalarmul) |entry| {
-        try writer.writeAll("    .{\n");
-        for (entry) |limb| try writer.print("        {d},\n", .{limb});
-        try writer.writeAll("    },\n");
-    }
-    try writer.writeAll("};\n");
-    try writer.writeByte('\n');
-    try writer.writeAll(
-        "pub const base_ecdh_block6: [1376][8]u64 align(64) = .{\n",
-    );
-    for (ecdh) |entry| {
-        try writer.writeAll("    .{\n");
-        for (entry) |limb| try writer.print("        {d},\n", .{limb});
-        try writer.writeAll("    },\n");
-    }
-    try writer.writeAll("};\n");
     try writer.flush();
 }

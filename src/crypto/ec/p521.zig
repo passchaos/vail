@@ -14,6 +14,9 @@ const scalar_inv_x86 = @import("p384_scalar_inv_x86.zig");
 const scalar_mul_x86 = @import("p521_scalar_mul_x86.zig");
 
 const field = @import("p521_field.zig");
+const p521_tables = @import("p521_tables.zig");
+pub const TableLayout = p521_tables.Layout;
+const BaseAffinePoint = p521_tables.BaseAffinePoint;
 const limb_count = field.limb_count;
 const encoded_length = field.encoded_length;
 const Limbs = field.Limbs;
@@ -167,7 +170,7 @@ pub fn ecdhPublicKey(
     defer std.crypto.secureZero(Scalar, (&scalar)[0..1]);
     var secret_point = SecretPoint.mulBasePrepared(
         scalar.value,
-        &secret_base_tables,
+        secret_base_tables,
     );
     defer std.crypto.secureZero(SecretPoint, (&secret_point)[0..1]);
     const public_point = secret_point.toJacobian();
@@ -417,7 +420,7 @@ pub const KeyPair = struct {
         var scalar = Scalar.fromBytes(&secret_key.bytes) catch
             return error.InvalidSecretKey;
         defer std.crypto.secureZero(Scalar, (&scalar)[0..1]);
-        const base_tables = SecretPoint.prepareBaseTables();
+        const base_tables = secret_base_tables.*;
         var secret_point = SecretPoint.mulBasePrepared(
             scalar.value,
             &base_tables,
@@ -708,7 +711,7 @@ pub const PreparedVerifier = struct {
                 input.scalar_for_base,
                 input.scalar_for_key,
                 &self.key_multiples,
-                &base_prepared_wnaf_multiples,
+                base_prepared_wnaf_multiples,
             ),
         );
     }
@@ -749,7 +752,7 @@ pub const ThroughputPreparedVerifier = struct {
                 input.scalar_for_base,
                 input.scalar_for_key,
                 &self.key_multiples,
-                &base_throughput_wnaf_multiples,
+                base_throughput_wnaf_multiples,
             ),
         );
     }
@@ -1275,12 +1278,33 @@ const Point = struct {
         negate_y: bool,
     ) Point {
         std.debug.assert(!other.identity);
-        const other_y = if (negate_y) other.y.neg() else other.y;
+        return self.addMixedCoords(other.x, other.y, negate_y);
+    }
+
+    fn addMixedBase(
+        self: Point,
+        other: *const BaseAffinePoint,
+        negate_y: bool,
+    ) Point {
+        return self.addMixedCoords(
+            .{ .value = other.x },
+            .{ .value = other.y },
+            negate_y,
+        );
+    }
+
+    inline fn addMixedCoords(
+        self: Point,
+        other_x: Fe,
+        other_y_raw: Fe,
+        negate_y: bool,
+    ) Point {
+        const other_y = if (negate_y) other_y_raw.neg() else other_y_raw;
         if (self.isIdentity()) {
-            return .{ .x = other.x, .y = other_y, .z = Fe.one_fe };
+            return .{ .x = other_x, .y = other_y, .z = Fe.one_fe };
         }
         const z1z1 = self.z.sq();
-        const second_x = other.x.mul(z1z1);
+        const second_x = other_x.mul(z1z1);
         const second_y = other_y.mul(self.z).mul(z1z1);
         if (self.x.equivalent(second_x)) {
             if (!self.y.equivalent(second_y)) return identity;
@@ -1316,7 +1340,7 @@ const Point = struct {
         scalar_for_base: Limbs,
         scalar_for_key: Limbs,
         key_multiples: *const [key_table_entries]AffinePoint,
-        base_multiples: *const [base_table_entries]AffinePoint,
+        base_multiples: *const [base_table_entries]BaseAffinePoint,
     ) Point {
         const base_wnaf = wnafSparse(base_width, scalar_for_base);
         const key_wnaf = wnafSparse(key_width, scalar_for_key);
@@ -1343,7 +1367,7 @@ const Point = struct {
                     if (base_digit < 0) -base_digit else base_digit,
                 );
                 std.debug.assert(magnitude <= 2 * base_multiples.len - 1);
-                result = result.addMixed(
+                result = result.addMixedBase(
                     &base_multiples[(magnitude - 1) / 2],
                     base_digit < 0,
                 );
@@ -1407,7 +1431,7 @@ const Point = struct {
                 std.debug.assert(
                     magnitude <= 2 * base_prepared_wnaf_multiples.len - 1,
                 );
-                result = result.addMixed(
+                result = result.addMixedBase(
                     &base_prepared_wnaf_multiples[(magnitude - 1) / 2],
                     base_digit < 0,
                 );
@@ -1499,10 +1523,7 @@ const SecretAffinePoint = struct {
     identity: u1 = 1,
 };
 
-const SecretBaseTable = struct {
-    x: [limb_count][secret_window_entries]u64,
-    y: [limb_count][secret_window_entries]u64,
-};
+const SecretBaseTable = p521_tables.SecretBaseTable;
 
 const SecretEcdhTable = struct {
     x: [limb_count][ecdh_window_entries]u64,
@@ -1844,7 +1865,7 @@ const SecretPoint = struct {
     }
 };
 
-const secret_base_tables = SecretPoint.prepareBaseTables();
+const secret_base_tables = p521_tables.secret_base_tables;
 
 fn nonceScalarFromAffineX(affine_x: Fe) SigningError!Scalar {
     const x_bytes = encodeField(affine_x.value);
@@ -2015,21 +2036,21 @@ fn batchToAffine(comptime count: usize, points: [count]Point) [count]AffinePoint
     return result;
 }
 
-const base_prepared_wnaf_multiples = blk: {
-    @setEvalBranchQuota(100_000_000);
-    break :blk batchToAffine(
-        base_wnaf_table_entries,
-        Point.precomputeOdd(base_wnaf_table_entries, Point.base),
-    );
-};
+const base_prepared_wnaf_multiples = p521_tables.base_prepared_wnaf_multiples;
+const base_throughput_wnaf_multiples = p521_tables.base_throughput_wnaf_multiples;
 
-const base_throughput_wnaf_multiples = blk: {
-    @setEvalBranchQuota(100_000_000);
-    break :blk batchToAffine(
+/// Recomputes `p521_tables.bin` at runtime for `tools/generate_p521_tables.zig`.
+pub fn generateTablesForTool(output: *TableLayout) void {
+    output.secret_base_tables = SecretPoint.prepareBaseTables();
+    const wnaf = batchToAffine(
         throughput_wnaf_table_entries,
         Point.precomputeOdd(throughput_wnaf_table_entries, Point.base),
     );
-};
+    for (&output.base_throughput_wnaf_multiples, wnaf) |*dst, src| {
+        std.debug.assert(!src.identity);
+        dst.* = .{ .x = src.x.value, .y = src.y.value };
+    }
+}
 
 inline fn curveRhs(x: Fe) Fe {
     return x.sq().mul(x).sub(x.mulSmall(3)).add(.{ .value = curve_b });
@@ -3794,6 +3815,36 @@ test "P-521 verifies independent OpenSSL RFC 8692 SHAKE signatures" {
             &public_key,
         ),
     );
+}
+
+test "P-521 embedded binary tables match live generator computation" {
+    const computed_secret = SecretPoint.prepareBaseTables();
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.asBytes(&computed_secret),
+        std.mem.asBytes(secret_base_tables),
+    );
+
+    const odd_points = batchToAffine(16, Point.precomputeOdd(16, Point.base));
+    for (odd_points, 0..) |expected, index| {
+        const stored = base_throughput_wnaf_multiples[index];
+        try std.testing.expectEqual(expected.x.value, stored.x);
+        try std.testing.expectEqual(expected.y.value, stored.y);
+    }
+
+    // Spot-check the last throughput multiple: (2*4095 + 1)*G = 8191*G.
+    const last_secret = SecretPoint.mulBasePrepared(
+        .{ 8191, 0, 0, 0, 0, 0, 0, 0, 0 },
+        &computed_secret,
+    );
+    const last_expected = batchToAffine(1, .{.{
+        .x = .{ .value = last_secret.x.value },
+        .y = .{ .value = last_secret.y.value },
+        .z = .{ .value = last_secret.z.value },
+    }})[0];
+    const last_stored = base_throughput_wnaf_multiples[4095];
+    try std.testing.expectEqual(last_expected.x.value, last_stored.x);
+    try std.testing.expectEqual(last_expected.y.value, last_stored.y);
 }
 
 fn decodeHex(comptime encoded: []const u8) [encoded.len / 2]u8 {

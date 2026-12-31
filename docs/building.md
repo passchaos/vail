@@ -111,8 +111,10 @@ Generated tables are checked in and must not be edited by hand:
 ```sh
 zig run tools/generate_p256_tables.zig
 zig run tools/generate_p384_tables.zig
+zig build generate-p521-tables
 zig run tools/generate_ed25519_base_table.zig
 zig run tools/generate_ed25519_verify_table.zig
+zig run tools/generate_ed25519_tables.zig
 zig run tools/generate_x25519_tables.zig
 zig run tools/generate_stringprep_data.zig
 zig build check-generated

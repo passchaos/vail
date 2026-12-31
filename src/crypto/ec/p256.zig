@@ -126,7 +126,7 @@ pub fn ecdhPublicKey(
         base_mul_x86.scalarMult(
             &output,
             &scalar_limbs,
-            &table_values.base_ecdh_block6,
+            table_values.base_ecdh_block6,
         );
         defer std.crypto.secureZero(u8, std.mem.asBytes(&output));
         var x = encodeScalar(output[0..4].*);
@@ -745,7 +745,7 @@ noinline fn secretBaseMulXCanonicalAssign(
         base_mul_x86.scalarMultX(
             output,
             scalar,
-            &table_values.base_ecdh_block6,
+            table_values.base_ecdh_block6,
         );
         return;
     }
@@ -966,29 +966,13 @@ const CachedJacobianPoint = struct {
     }
 };
 
-const base_affine_table = loadBaseAffineTable();
-const base_comb_table = loadBaseCombTable();
-
 const SecretAffinePoint = struct {
     point: AffinePoint,
     identity: u1,
 };
 
-const SecretBaseTable = struct {
-    x: [4][secret_window_entries]u64,
-    y: [4][secret_window_entries]u64,
-};
-
-const secret_base_tables = blk: {
-    var tables: [secret_comb_tables]SecretBaseTable = undefined;
-    for (0..secret_comb_tables) |group| {
-        tables[group] = .{
-            .x = table_values.base_comb_4x6[group][0],
-            .y = table_values.base_comb_4x6[group][1],
-        };
-    }
-    break :blk tables;
-};
+const SecretBaseTable = table_values.SecretBaseTable;
+const secret_base_tables = table_values.base_comb_4x6;
 
 noinline fn selectSecretBaseAssign(
     output: *SecretAffinePoint,
@@ -1167,31 +1151,6 @@ fn affineFromP256(point: P256) AffinePoint {
     return .{ .x = affine.x, .y = affine.y };
 }
 
-fn loadBaseAffineTable() [base_wnaf_entries]AffinePoint {
-    var result: [base_wnaf_entries]AffinePoint = undefined;
-    for (&result, 0..) |*point, index| {
-        point.* = .{
-            .x = .{ .limbs = table_values.base_wnaf_10[0][index] },
-            .y = .{ .limbs = table_values.base_wnaf_10[1][index] },
-        };
-    }
-    return result;
-}
-
-fn loadBaseCombTable() [comb_groups][comb_entries]AffinePoint {
-    @setEvalBranchQuota(10_000);
-    var result: [comb_groups][comb_entries]AffinePoint = undefined;
-    for (&result, 0..) |*group, group_index| {
-        for (group, 0..) |*point, index| {
-            point.* = .{
-                .x = .{ .limbs = table_values.base_comb_4x8[group_index][0][index] },
-                .y = .{ .limbs = table_values.base_comb_4x8[group_index][1][index] },
-            };
-        }
-    }
-    return result;
-}
-
 fn precomputeProjective(
     comptime entries: usize,
     point: AffinePoint,
@@ -1341,7 +1300,7 @@ fn doubleScalarMulProjectiveTable(
         const base_digit = base_wnaf.entries[base_index].digit;
         result = JacobianPoint.fromAffine(signedWnafPoint(
             base_wnaf_entries,
-            &base_affine_table,
+            table_values.base_wnaf_10,
             base_digit,
         ));
     }
@@ -1369,7 +1328,7 @@ fn doubleScalarMulProjectiveTable(
             const base_digit = base_wnaf.entries[base_index].digit;
             const base_point = signedWnafPoint(
                 base_wnaf_entries,
-                &base_affine_table,
+                table_values.base_wnaf_10,
                 base_digit,
             );
             result = if (comptime point_adx.enabled)
@@ -1449,13 +1408,16 @@ fn wnafSparse(comptime width: usize, scalar: [32]u8) Wnaf(width) {
 
 fn signedWnafPoint(
     comptime entries: usize,
-    table: *const [entries]AffinePoint,
+    table: *const [entries][2][4]u64,
     digit: i16,
 ) AffinePoint {
     const magnitude: usize = @intCast(if (digit < 0) -digit else digit);
-    var point = table[(magnitude - 1) / 2];
-    if (digit < 0) point = point.neg();
-    return point;
+    const entry = table[(magnitude - 1) / 2];
+    const y: Fe = .{ .limbs = entry[1] };
+    return .{
+        .x = .{ .limbs = entry[0] },
+        .y = if (digit < 0) y.neg() else y,
+    };
 }
 
 fn signedWnafProjectivePoint(
@@ -1487,7 +1449,11 @@ fn doubleScalarMulComb(
         inline for (0..comb_groups) |group| {
             const base_digit = combDigit(&scalars[0], window, group);
             if (base_digit != 0) {
-                result = result.addMixed(base_comb_table[group][base_digit]);
+                const entry = table_values.base_comb_4x8[group][base_digit];
+                result = result.addMixed(.{
+                    .x = .{ .limbs = entry[0] },
+                    .y = .{ .limbs = entry[1] },
+                });
                 started = true;
             }
             const public_digit = combDigit(&scalars[1], window, group);
