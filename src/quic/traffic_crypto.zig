@@ -101,6 +101,7 @@ pub const Keys = struct {
             return error.HashMismatch;
         }
         var compatibility_secret = [_]u8{0} ** secret_len;
+        defer std.crypto.secureZero(u8, &compatibility_secret);
         if (traffic_secret.hash == .sha256) {
             compatibility_secret =
                 traffic_secret.sha256() catch unreachable;
@@ -117,8 +118,9 @@ pub const Keys = struct {
             .aes_128_gcm_sha256,
             .aes_128_ccm_sha256,
             => {
-                const sha256_secret =
+                var sha256_secret =
                     traffic_secret.sha256() catch unreachable;
+                defer std.crypto.secureZero(u8, &sha256_secret);
                 var expander: sha256.PreparedHmac = undefined;
                 expander.initInto(&sha256_secret);
                 defer expander.deinit();
@@ -141,10 +143,11 @@ pub const Keys = struct {
                     );
             },
             .aes_256_gcm_sha384 => {
-                const derived = aes256_sha384.Keys.derive(
+                var derived = aes256_sha384.Keys.derive(
                     traffic_secret.sha384() catch unreachable,
                     labels,
                 );
+                defer derived.deinit();
                 keys.iv = derived.iv;
                 keys.key = derived.key;
                 keys.hp = derived.hp;
@@ -152,8 +155,9 @@ pub const Keys = struct {
             .sm4_gcm_sm3,
             .sm4_ccm_sm3,
             => {
-                const sm3_secret =
+                var sm3_secret =
                     traffic_secret.sm3() catch unreachable;
+                defer std.crypto.secureZero(u8, &sm3_secret);
                 keys.iv = std.crypto.tls.hkdfExpandLabel(
                     HkdfSm3,
                     sm3_secret,
@@ -179,8 +183,9 @@ pub const Keys = struct {
                     );
             },
             .chacha20_poly1305_sha256 => {
-                const sha256_secret =
+                var sha256_secret =
                     traffic_secret.sha256() catch unreachable;
+                defer std.crypto.secureZero(u8, &sha256_secret);
                 var expander: sha256.PreparedHmac = undefined;
                 expander.initInto(&sha256_secret);
                 defer expander.deinit();
@@ -215,11 +220,12 @@ pub const Keys = struct {
         self: Keys,
         labels: Labels,
     ) DeriveError!Keys {
-        const next_secret = try nextTrafficSecret(
+        var next_secret = try nextTrafficSecret(
             self.suite,
             self.traffic_secret,
             labels,
         );
+        defer next_secret.deinit();
         var next = try deriveChecked(self.suite, next_secret, labels);
         next.hp = self.hp;
         return next;

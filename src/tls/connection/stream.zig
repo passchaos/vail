@@ -274,6 +274,11 @@ pub fn ProtectedReceiver(comptime max_handshake_message_len: usize) type {
         peer_closed: bool = false,
         failed: bool = false,
 
+        pub fn deinit(self: *Self) void {
+            std.crypto.secureZero(u8, &self.plaintext);
+            self.* = undefined;
+        }
+
         pub fn peerClosed(self: *const Self) bool {
             return self.peer_closed;
         }

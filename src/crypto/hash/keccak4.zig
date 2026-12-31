@@ -170,6 +170,7 @@ pub fn shake256MldsaMask(
     if (comptime !enabled) @compileError("four-way fast SHAKE256 is unavailable");
     const rate = std.crypto.hash.sha3.Shake256.block_length;
     var states: [4][25]u64 align(32) = [_][25]u64{[_]u64{0} ** 25} ** 4;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&states));
     for (&states, 0..) |*state, lane| {
         inline for (0..8) |word| {
             state[word] = std.mem.readInt(
@@ -204,6 +205,7 @@ pub fn shake256MldsaEta(
     if (comptime !enabled) @compileError("four-way fast SHAKE256 is unavailable");
     const rate = std.crypto.hash.sha3.Shake256.block_length;
     var states: [4][25]u64 align(32) = [_][25]u64{[_]u64{0} ** 25} ** 4;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&states));
     for (&states, 0..) |*state, lane| {
         inline for (0..8) |word| {
             state[word] = std.mem.readInt(

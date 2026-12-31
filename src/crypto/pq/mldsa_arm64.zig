@@ -247,6 +247,7 @@ pub fn rejectEta4(
     // The AArch64 kernel always fills up to 256 coefficients; truncate when a
     // caller asks for a smaller window.
     var temp: [256]i32 align(32) = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&temp));
     const count: usize = @intCast(vailMldsaRejectEta4Arm64(
         &temp,
         input,

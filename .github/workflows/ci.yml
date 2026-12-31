@@ -16,6 +16,7 @@ jobs:
             os: ubuntu-latest
             optimize: Debug
             cpu: native
+            fuzz: true
           - name: linux-x86_64-release-safe
             os: ubuntu-latest
             optimize: ReleaseSafe
@@ -121,15 +122,15 @@ jobs:
 
       - name: ReleaseFast test suites
         working-directory: vail
-        run: zig build test-all -Doptimize=ReleaseFast
+        run: zig build test-all -Doptimize=ReleaseFast -Dcpu=native
 
       - name: Build examples
         working-directory: vail
-        run: zig build examples -Doptimize=ReleaseFast
+        run: zig build examples -Doptimize=ReleaseFast -Dcpu=native
 
       - name: OpenSSL interoperability smoke test
         working-directory: vail
-        run: zig build interop-openssl-p256-sign -Doptimize=ReleaseFast
+        run: zig build interop-openssl-p256-sign -Doptimize=ReleaseFast -Dcpu=native
 
   compile-targets:
     name: compile-targets

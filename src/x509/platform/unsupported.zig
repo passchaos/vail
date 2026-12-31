@@ -8,6 +8,7 @@ const x509_verifier = @import("../verifier.zig");
 
 pub const Options = struct {
     verify_host: bool = true,
+    check_revocation: bool = false,
 };
 
 pub const Verifier = struct {

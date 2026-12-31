@@ -34,6 +34,11 @@ pub const Keys = struct {
     iv: [iv_len]u8,
     hp: [key_len]u8,
 
+    pub fn deinit(self: *Keys) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(self));
+        self.* = undefined;
+    }
+
     pub fn derive(secret: [secret_len]u8, labels: Labels) Keys {
         var expander = fast_sha2.PreparedHmac(Sha384).init(&secret);
         defer expander.deinit();

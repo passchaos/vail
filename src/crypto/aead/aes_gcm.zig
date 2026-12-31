@@ -148,6 +148,7 @@ fn AesGcm(comptime Aes: type) type {
             std.mem.writeInt(u32, counter[nonce_length..][0..4], 1, .big);
 
             var tag_mask: [tag_length]u8 = undefined;
+            defer std.crypto.secureZero(u8, &tag_mask);
             if (comptime aes_gcm_arm64.enabled) {
                 self.aes.encrypt(&tag_mask, &counter);
                 // The kernels consume the counter of the first data block.
@@ -184,7 +185,8 @@ fn AesGcm(comptime Aes: type) type {
             xorTag(tag, tag_mask);
         }
 
-        /// The plaintext buffer is undefined when authentication fails.
+        /// On authentication failure, `plaintext` is zeroed before returning
+        /// `error.AuthenticationFailed`.
         pub fn decrypt(
             self: *const Self,
             plaintext: []u8,
@@ -201,6 +203,7 @@ fn AesGcm(comptime Aes: type) type {
             std.mem.writeInt(u32, counter[nonce_length..][0..4], 1, .big);
 
             var tag_mask: [tag_length]u8 = undefined;
+            defer std.crypto.secureZero(u8, &tag_mask);
             self.aes.encrypt(&tag_mask, &counter);
 
             if (comptime aes_gcm_arm64.enabled) {
@@ -236,7 +239,7 @@ fn AesGcm(comptime Aes: type) type {
                 tag,
             )) {
                 std.crypto.secureZero(u8, &computed_tag);
-                @memset(plaintext, undefined);
+                std.crypto.secureZero(u8, plaintext);
                 return error.AuthenticationFailed;
             }
 
@@ -330,8 +333,8 @@ fn AesGcm(comptime Aes: type) type {
         }
 
         /// Stitched ARM64 path for decryption. Whole blocks are decrypted by
-        /// the kernel before the tag is known, matching the contract that the
-        /// plaintext buffer is undefined when authentication fails.
+        /// the kernel before the tag is known; if authentication fails, the
+        /// entire plaintext buffer is wiped with `secureZero` before returning.
         fn decryptStitched(
             self: *const Self,
             plaintext: []u8,
@@ -351,6 +354,7 @@ fn AesGcm(comptime Aes: type) type {
             var counter = initial_counter;
             if (full_len > 0) {
                 var xi: [Ghash.block_length]u8 = undefined;
+                defer std.crypto.secureZero(u8, &xi);
                 std.mem.writeInt(u128, &xi, accumulator, .big);
                 aes_gcm_arm64.decrypt(
                     &self.stitched.key,
@@ -400,7 +404,7 @@ fn AesGcm(comptime Aes: type) type {
                 tag,
             )) {
                 std.crypto.secureZero(u8, &computed_tag);
-                @memset(plaintext, undefined);
+                std.crypto.secureZero(u8, plaintext);
                 return error.AuthenticationFailed;
             }
 
@@ -742,6 +746,36 @@ fn testInPlace(
     try std.testing.expectEqualSlices(u8, &expected_tag, &tag);
     try context.decrypt(&buffer, &buffer, tag, associated_data, nonce);
     try std.testing.expectEqualSlices(u8, &plaintext, &buffer);
+}
+
+test "prepared AES-GCM zeroes plaintext buffer on authentication failure" {
+    inline for (.{ Aes128Gcm, Aes256Gcm }) |Prepared| {
+        var key: [Prepared.key_length]u8 = undefined;
+        for (&key, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+        const nonce = [_]u8{0x42} ** Prepared.nonce_length;
+        var plaintext: [263]u8 = undefined;
+        for (&plaintext, 0..) |*b, i| b.* = @truncate(i *% 13 +% 7);
+
+        var context = Prepared.init(key);
+        defer context.deinit();
+
+        var ciphertext: [plaintext.len]u8 = undefined;
+        var tag: [Prepared.tag_length]u8 = undefined;
+        context.encrypt(&ciphertext, &tag, &plaintext, "aad", nonce);
+
+        var bad_tag = tag;
+        bad_tag[0] ^= 0x01;
+        var opened: [plaintext.len]u8 = [_]u8{0xaa} ** plaintext.len;
+        try std.testing.expectError(
+            error.AuthenticationFailed,
+            context.decrypt(&opened, &ciphertext, bad_tag, "aad", nonce),
+        );
+        try std.testing.expectEqualSlices(
+            u8,
+            &([_]u8{0} ** plaintext.len),
+            &opened,
+        );
+    }
 }
 
 fn testNistVector(

@@ -32,10 +32,12 @@ extern fn CFDataCreate(
     bytes: [*c]const u8,
     length: CFIndex,
 ) ?CFDataRef;
-extern fn CFStringCreateWithCString(
+extern fn CFStringCreateWithBytes(
     allocator: CFAllocatorRef,
-    c_str: [*c]const u8,
+    bytes: [*]const u8,
+    num_bytes: CFIndex,
     encoding: CFStringEncoding,
+    is_external_representation: Boolean,
 ) ?CFStringRef;
 extern fn CFArrayCreate(
     allocator: CFAllocatorRef,
@@ -58,6 +60,10 @@ extern fn SecTrustCreateWithCertificates(
     policies: CFTypeRef,
     trust: *?SecTrustRef,
 ) OSStatus;
+extern fn SecTrustSetOCSPResponse(
+    trust: SecTrustRef,
+    response_data: ?CFTypeRef,
+) OSStatus;
 extern fn SecTrustEvaluateWithError(
     trust: SecTrustRef,
     error_out: *?CFErrorRef,
@@ -65,6 +71,9 @@ extern fn SecTrustEvaluateWithError(
 
 pub const Options = struct {
     verify_host: bool = true,
+    /// Reserved for cross-platform `Options` parity; Security.framework applies
+    /// the system trust and revocation policy (plus any stapled OCSP response).
+    check_revocation: bool = false,
 };
 
 pub const Verifier = struct {
@@ -110,6 +119,11 @@ pub const Verifier = struct {
             trust.server_name orelse return error.MissingServerName
         else
             null;
+        if (server_name) |name| {
+            if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) {
+                return error.InvalidServerName;
+            }
+        }
 
         var certificates: [32]?*const anyopaque = undefined;
         var certificate_count: usize = 0;
@@ -142,22 +156,24 @@ pub const Verifier = struct {
         ) orelse return error.OutOfMemory;
         defer CFRelease(array);
 
-        var hostname: ?[:0]u8 = null;
-        defer if (hostname) |name| self.allocator.free(name);
         var cf_hostname: ?CFStringRef = null;
         defer if (cf_hostname) |value| CFRelease(value);
 
         if (server_name) |name| {
-            hostname = try self.allocator.dupeZ(u8, name);
-            cf_hostname = CFStringCreateWithCString(
+            cf_hostname = CFStringCreateWithBytes(
                 null,
-                hostname.?.ptr,
+                name.ptr,
+                @intCast(name.len),
                 kCFStringEncodingUTF8,
+                0,
             ) orelse return error.OutOfMemory;
         }
 
+        // Always require serverAuth EKU (`server = 1`); passing `cf_hostname = null`
+        // disables hostname matching when `verify_host == false` without switching
+        // the policy to clientAuth.
         const policy = SecPolicyCreateSSL(
-            if (server_name != null) 1 else 0,
+            1,
             cf_hostname,
         ) orelse return error.OutOfMemory;
         defer CFRelease(policy);
@@ -171,6 +187,26 @@ pub const Verifier = struct {
             return error.CertificateUntrusted;
         }
         defer CFRelease(trust_ref);
+
+        const stapled_ocsp: ?[]const u8 = trust.ocsp_response orelse blk: {
+            if (trust.ocsp_responses) |responses| {
+                if (responses.len > 0) break :blk responses[0];
+            }
+            break :blk null;
+        };
+        if (stapled_ocsp) |ocsp_der| {
+            if (ocsp_der.len > 0) {
+                const ocsp_data = CFDataCreate(
+                    null,
+                    ocsp_der.ptr,
+                    @intCast(ocsp_der.len),
+                ) orelse return error.OutOfMemory;
+                defer CFRelease(ocsp_data);
+                if (SecTrustSetOCSPResponse(trust_ref.?, ocsp_data) != errSecSuccess) {
+                    return error.CertificateUntrusted;
+                }
+            }
+        }
 
         var error_ref: ?CFErrorRef = null;
         const trusted = SecTrustEvaluateWithError(trust_ref.?, &error_ref);

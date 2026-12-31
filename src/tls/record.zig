@@ -84,14 +84,16 @@ pub const Keys = struct {
         };
         switch (suite) {
             .aes_128_gcm_sha256 => {
-                const value = traffic_secret.sha256() catch return error.HashMismatch;
+                var value = traffic_secret.sha256() catch return error.HashMismatch;
+                defer std.crypto.secureZero(u8, &value);
                 deriveSha256KeyAndIv(16, &keys, &value);
                 keys.prepared = .{ .aes_gcm = prepared_aes_gcm.Context.init128(
                     keys.key[0..Aes128Gcm.key_length].*,
                 ) };
             },
             .aes_128_ccm_sha256 => {
-                const value = traffic_secret.sha256() catch return error.HashMismatch;
+                var value = traffic_secret.sha256() catch return error.HashMismatch;
+                defer std.crypto.secureZero(u8, &value);
                 deriveSha256KeyAndIv(
                     aes_ccm.Aes128Ccm.key_length,
                     &keys,
@@ -102,7 +104,8 @@ pub const Keys = struct {
                 ) };
             },
             .aes_128_ccm_8_sha256 => {
-                const value = traffic_secret.sha256() catch return error.HashMismatch;
+                var value = traffic_secret.sha256() catch return error.HashMismatch;
+                defer std.crypto.secureZero(u8, &value);
                 deriveSha256KeyAndIv(
                     aes_ccm.Aes128Ccm8.key_length,
                     &keys,
@@ -113,7 +116,8 @@ pub const Keys = struct {
                 ) };
             },
             .aes_256_gcm_sha384 => {
-                const value = traffic_secret.sha384() catch return error.HashMismatch;
+                var value = traffic_secret.sha384() catch return error.HashMismatch;
+                defer std.crypto.secureZero(u8, &value);
                 var expander = fast_sha2.PreparedHmac(fast_sha2.Sha384).init(
                     &value,
                 );
@@ -123,11 +127,13 @@ pub const Keys = struct {
                 keys.prepared = .{ .aes_gcm = prepared_aes_gcm.Context.init256(keys.key) };
             },
             .chacha20_poly1305_sha256 => {
-                const value = traffic_secret.sha256() catch return error.HashMismatch;
+                var value = traffic_secret.sha256() catch return error.HashMismatch;
+                defer std.crypto.secureZero(u8, &value);
                 deriveSha256KeyAndIv(32, &keys, &value);
             },
             .sm4_gcm_sm3 => {
-                const value = traffic_secret.sm3() catch return error.HashMismatch;
+                var value = traffic_secret.sm3() catch return error.HashMismatch;
+                defer std.crypto.secureZero(u8, &value);
                 keys.key[0..16].* = std.crypto.tls.hkdfExpandLabel(
                     HkdfSm3,
                     value,
@@ -147,7 +153,8 @@ pub const Keys = struct {
                 ) };
             },
             .sm4_ccm_sm3 => {
-                const value = traffic_secret.sm3() catch return error.HashMismatch;
+                var value = traffic_secret.sm3() catch return error.HashMismatch;
+                defer std.crypto.secureZero(u8, &value);
                 keys.key[0..sm4.Ccm.key_length].* = std.crypto.tls.hkdfExpandLabel(
                     HkdfSm3,
                     value,
@@ -238,6 +245,7 @@ pub const Keys = struct {
             .big,
         );
         var inner: [max_inner_plaintext_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, inner[0..ciphertext_len]);
         @memcpy(inner[0..plaintext.len], plaintext);
         inner[plaintext.len] = inner_type;
         @memset(inner[plaintext.len + 1 .. ciphertext_len], 0);

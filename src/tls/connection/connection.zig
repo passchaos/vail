@@ -147,6 +147,7 @@ pub fn ApplicationConnection(comptime max_handshake_message_len: usize) type {
 
         pub fn deinit(self: *Self) void {
             if (!self.secrets_extracted) self.traffic.deinit();
+            self.receiver.deinit();
             self.* = undefined;
         }
 

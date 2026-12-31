@@ -1,8 +1,9 @@
-//! Windows platform certificate verification through CryptoAPI/WinTrust.
+//! Windows platform certificate verification through CryptoAPI.
 //!
 //! `CertGetCertificateChain` uses the Windows certificate stores and AIA
 //! retrieval; `CertVerifyCertificateChainPolicy` applies the system SSL policy,
-//! including enterprise-installed roots and platform revocation behavior.
+//! including enterprise-installed roots. Online revocation checking is enabled
+//! when `Options.check_revocation` is true.
 
 const std = @import("std");
 const x509_verifier = @import("../verifier.zig");
@@ -53,6 +54,7 @@ const c = struct {
     const PKCS_7_ASN_ENCODING: DWORD = 0x00010000;
     const CERT_STORE_CREATE_NEW_FLAG: DWORD = 0x00002000;
     const CERT_STORE_ADD_ALWAYS: DWORD = 4;
+    const CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT: DWORD = 0x40000000;
 
     extern "crypt32" fn CertCreateCertificateContext(
         dwCertEncodingType: DWORD,
@@ -107,11 +109,15 @@ const SECURITY_FLAG_IGNORE_CERT_CN_INVALID = c.SECURITY_FLAG_IGNORE_CERT_CN_INVA
 
 pub const Options = struct {
     verify_host: bool = true,
+    /// When true, pass `CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT` to
+    /// `CertGetCertificateChain` so CryptoAPI enforces revocation checks.
+    check_revocation: bool = false,
 };
 
 pub const Verifier = struct {
     allocator: std.mem.Allocator,
     verify_host: bool,
+    check_revocation: bool,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -120,6 +126,7 @@ pub const Verifier = struct {
         return .{
             .allocator = allocator,
             .verify_host = options.verify_host,
+            .check_revocation = options.check_revocation,
         };
     }
 
@@ -146,6 +153,21 @@ pub const Verifier = struct {
 
     fn verify(self: *const Verifier, trust: x509_verifier.TrustContext) !void {
         if (trust.chain.len == 0) return error.EmptyCertificateChain;
+        if (trust.chain.len > 32) return error.CertificatePathTooManyCertificates;
+
+        var server_name: ?[:0]u16 = null;
+        defer if (server_name) |name| self.allocator.free(name);
+        if (self.verify_host) {
+            const name = trust.server_name orelse
+                return error.MissingServerName;
+            if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) {
+                return error.InvalidServerName;
+            }
+            server_name = try std.unicode.utf8ToUtf16LeAllocZ(
+                self.allocator,
+                name,
+            );
+        }
 
         const leaf_der = trust.chain[0];
         const leaf = c.CertCreateCertificateContext(
@@ -183,6 +205,10 @@ pub const Verifier = struct {
 
         var chain_para: c.CERT_CHAIN_PARA = std.mem.zeroes(c.CERT_CHAIN_PARA);
         chain_para.cbSize = @sizeOf(c.CERT_CHAIN_PARA);
+        const chain_flags: c.DWORD = if (self.check_revocation)
+            c.CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+        else
+            0;
         var chain: c.PCCERT_CHAIN_CONTEXT = null;
         if (c.CertGetCertificateChain(
             null,
@@ -190,24 +216,13 @@ pub const Verifier = struct {
             null,
             store,
             &chain_para,
-            0,
+            chain_flags,
             null,
             &chain,
         ) == 0) {
             return error.CertificateUntrusted;
         }
         defer c.CertFreeCertificateChain(chain);
-
-        var server_name: ?[:0]u16 = null;
-        defer if (server_name) |name| self.allocator.free(name);
-        if (self.verify_host) {
-            const name = trust.server_name orelse
-                return error.MissingServerName;
-            server_name = try std.unicode.utf8ToUtf16LeAllocZ(
-                self.allocator,
-                name,
-            );
-        }
 
         var ssl_para: c.SSL_EXTRA_CERT_CHAIN_POLICY_PARA =
             std.mem.zeroes(c.SSL_EXTRA_CERT_CHAIN_POLICY_PARA);

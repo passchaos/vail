@@ -36,4 +36,23 @@ test "platform verifier rejects an untrusted self-signed chain" {
             .chain = &.{&der},
         }),
     );
+
+    // Embedded NUL in server_name must be rejected rather than silently truncated.
+    try std.testing.expectError(
+        error.InvalidServerName,
+        callback(trust_verifier.context, .{
+            .server_name = "localhost\x00.evil.example",
+            .chain = &.{&der},
+        }),
+    );
+
+    // Overly deep chains must be rejected cleanly before OS API calls.
+    var deep_chain: [33][]const u8 = [_][]const u8{&der} ** 33;
+    try std.testing.expectError(
+        error.CertificatePathTooManyCertificates,
+        callback(trust_verifier.context, .{
+            .server_name = "localhost",
+            .chain = &deep_chain,
+        }),
+    );
 }
