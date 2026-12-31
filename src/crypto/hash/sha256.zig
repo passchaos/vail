@@ -31,8 +31,10 @@ pub fn eql(expected: Digest, received: Digest) bool {
 /// HKDF PRK; retaining the states after the ipad and opad blocks avoids two
 /// redundant SHA-256 compressions for every additional label.
 pub const PreparedHmac = struct {
-    inner: Sha256,
-    outer: Sha256,
+    const State = if (accelerated) [8]u32 else Sha256;
+
+    inner: State,
+    outer: State,
 
     pub fn init(key: *const Digest) PreparedHmac {
         var result: PreparedHmac = undefined;
@@ -45,12 +47,20 @@ pub const PreparedHmac = struct {
         defer std.crypto.secureZero(u8, &pad);
         for (key, 0..) |byte, index| pad[index] ^= byte;
 
-        self.inner = Sha256.init(.{});
-        self.inner.update(&pad);
+        if (comptime accelerated) {
+            self.inner = Sha256.init(.{}).s;
+            sha256Blocks(&self.inner, &pad, 1, &pad, false);
+            for (&pad) |*byte| byte.* ^= 0x36 ^ 0x5c;
+            self.outer = Sha256.init(.{}).s;
+            sha256Blocks(&self.outer, &pad, 1, &pad, false);
+        } else {
+            self.inner = Sha256.init(.{});
+            self.inner.update(&pad);
 
-        for (&pad) |*byte| byte.* ^= 0x36 ^ 0x5c;
-        self.outer = Sha256.init(.{});
-        self.outer.update(&pad);
+            for (&pad) |*byte| byte.* ^= 0x36 ^ 0x5c;
+            self.outer = Sha256.init(.{});
+            self.outer.update(&pad);
+        }
     }
 
     pub fn create(
@@ -59,10 +69,12 @@ pub const PreparedHmac = struct {
         message: []const u8,
     ) void {
         if (comptime accelerated) {
-            if (message.len >= Sha256.block_length) {
+            if (message.len <= Sha256.block_length - 9) {
+                self.createShort(output, message);
+            } else {
                 self.createAccelerated(output, message);
-                return;
             }
+            return;
         }
         var inner = self.inner;
         defer std.crypto.secureZero(Sha256, (&inner)[0..1]);
@@ -83,8 +95,8 @@ pub const PreparedHmac = struct {
         output: *Digest,
         message: []const u8,
     ) void {
-        var inner_state = self.inner.s;
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&inner_state));
+        var state = self.inner;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&state));
         var block = [_]u8{0} ** Sha256.block_length;
         defer std.crypto.secureZero(u8, &block);
 
@@ -103,7 +115,7 @@ pub const PreparedHmac = struct {
                 .big,
             );
             sha256Blocks(
-                &inner_state,
+                &state,
                 message_blocks,
                 full_blocks,
                 &block,
@@ -111,7 +123,7 @@ pub const PreparedHmac = struct {
             );
         } else {
             sha256Blocks(
-                &inner_state,
+                &state,
                 message_blocks,
                 full_blocks,
                 &block,
@@ -125,11 +137,11 @@ pub const PreparedHmac = struct {
                     @as(u64, @intCast(message.len))) * 8,
                 .big,
             );
-            sha256Blocks(&inner_state, &block, 1, &block, false);
+            sha256Blocks(&state, &block, 1, &block, false);
         }
 
         @memset(&block, 0);
-        writeDigest(&inner_state, block[0..digest_len]);
+        writeDigest(&state, block[0..digest_len]);
         block[digest_len] = 0x80;
         std.mem.writeInt(
             u64,
@@ -138,10 +150,9 @@ pub const PreparedHmac = struct {
             .big,
         );
 
-        var outer = self.outer;
-        defer std.crypto.secureZero(Sha256, (&outer)[0..1]);
-        outer.update(&block);
-        writeDigest(&outer.s, output);
+        state = self.outer;
+        sha256Blocks(&state, &block, 1, &block, false);
+        writeDigest(&state, output);
     }
 
     pub fn createShort(
@@ -160,6 +171,27 @@ pub const PreparedHmac = struct {
             (Sha256.block_length + @as(u64, @intCast(message.len))) * 8,
             .big,
         );
+
+        if (comptime accelerated) {
+            var state = self.inner;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&state));
+            sha256Blocks(&state, &block, 1, &block, false);
+
+            @memset(&block, 0);
+            writeDigest(&state, block[0..digest_len]);
+            block[digest_len] = 0x80;
+            std.mem.writeInt(
+                u64,
+                block[56..64],
+                (Sha256.block_length + digest_len) * 8,
+                .big,
+            );
+
+            state = self.outer;
+            sha256Blocks(&state, &block, 1, &block, false);
+            writeDigest(&state, output);
+            return;
+        }
 
         var inner = self.inner;
         defer std.crypto.secureZero(Sha256, (&inner)[0..1]);

@@ -12,7 +12,10 @@ const rsa_pss = @import("../rsa_pss.zig");
 
 const rsa_montgomery = @import("rsa_montgomery.zig");
 const Montgomery1024 = rsa_montgomery.Montgomery1024;
+const Montgomery1536 = rsa_montgomery.Montgomery1536;
 const Montgomery2048 = rsa_montgomery.Montgomery2048;
+const Montgomery3072 = rsa_montgomery.Montgomery3072;
+const Montgomery4096 = rsa_montgomery.Montgomery4096;
 
 const Sha224 = std.crypto.hash.sha2.Sha224;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -56,10 +59,16 @@ pub const Error = error{
     KeyAlgorithmMismatch,
 };
 
-/// Reusable RSA-2048 public-key state for the common exponent 65537.
+/// Reusable RSA-2048/3072/4096 public-key state for the common exponent 65537.
 /// The Montgomery context is public data and does not require wiping.
 pub const PreparedPublicKey = struct {
-    context: Montgomery2048,
+    const Context = union(enum) {
+        bits2048: Montgomery2048,
+        bits3072: Montgomery3072,
+        bits4096: Montgomery4096,
+    };
+
+    context: Context,
     modulus_bits: usize,
 
     pub fn init(
@@ -69,12 +78,26 @@ pub const PreparedPublicKey = struct {
         if (!std.mem.eql(u8, exponent, "\x01\x00\x01")) {
             return error.UnsupportedPublicExponent;
         }
-        if (modulus.len != Montgomery2048.encoded_length or modulus[0] == 0) {
+        if (modulus.len == 0 or modulus[0] == 0) {
             return error.UnsupportedModulusBits;
         }
+        const context: Context = switch (modulus.len) {
+            Montgomery2048.encoded_length => .{
+                .bits2048 = Montgomery2048.init(modulus) catch
+                    return error.InvalidPublicKey,
+            },
+            Montgomery3072.encoded_length => .{
+                .bits3072 = Montgomery3072.init(modulus) catch
+                    return error.InvalidPublicKey,
+            },
+            Montgomery4096.encoded_length => .{
+                .bits4096 = Montgomery4096.init(modulus) catch
+                    return error.InvalidPublicKey,
+            },
+            else => return error.UnsupportedModulusBits,
+        };
         return .{
-            .context = Montgomery2048.init(modulus) catch
-                return error.InvalidPublicKey,
+            .context = context,
             .modulus_bits = modulus.len * 8 - @clz(modulus[0]),
         };
     }
@@ -189,6 +212,29 @@ pub const PreparedPublicKey = struct {
         return self.verifyPssImpl(Hash, message_parts, signature, false);
     }
 
+    fn recoverEncodedMessage(
+        self: *const PreparedPublicKey,
+        signature: []const u8,
+        buffer: *[Montgomery4096.encoded_length]u8,
+    ) Error![]u8 {
+        switch (self.context) {
+            inline else => |*ctx| {
+                const Mont = @TypeOf(ctx.*);
+                if (signature.len != Mont.encoded_length) {
+                    return error.InvalidSignature;
+                }
+                const encoded_signature = signature[0..Mont.encoded_length].*;
+                const signature_limbs = Mont.decode(&encoded_signature);
+                if (!Mont.lessThan(signature_limbs, ctx.modulus)) {
+                    return error.InvalidSignature;
+                }
+                const recovered_limbs = ctx.pow65537(signature_limbs);
+                Mont.encode(recovered_limbs, buffer[0..Mont.encoded_length]);
+                return buffer[0..Mont.encoded_length];
+            },
+        }
+    }
+
     fn verifyPssImpl(
         self: *const PreparedPublicKey,
         comptime Hash: type,
@@ -196,22 +242,15 @@ pub const PreparedPublicKey = struct {
         signature: []const u8,
         comptime auto_salt: bool,
     ) Error!void {
-        if (signature.len != Montgomery2048.encoded_length) {
-            return error.InvalidSignature;
-        }
-        const encoded_signature = signature[0..Montgomery2048.encoded_length].*;
-        const signature_limbs = Montgomery2048.decode(&encoded_signature);
-        if (!Montgomery2048.lessThan(
-            signature_limbs,
-            self.context.modulus,
-        )) return error.InvalidSignature;
-        const recovered_limbs = self.context.pow65537(signature_limbs);
-        var encoded_message: [Montgomery2048.encoded_length]u8 = undefined;
-        Montgomery2048.encode(recovered_limbs, &encoded_message);
+        var encoded_buffer: [Montgomery4096.encoded_length]u8 = undefined;
+        const encoded_message = try self.recoverEncodedMessage(
+            signature,
+            &encoded_buffer,
+        );
         return verifyPssEncoding(
             Hash,
             message_parts,
-            &encoded_message,
+            encoded_message,
             self.modulus_bits - 1,
             auto_salt,
         );
@@ -223,18 +262,11 @@ pub const PreparedPublicKey = struct {
         message_parts: []const []const u8,
         signature: []const u8,
     ) Error!void {
-        if (signature.len != Montgomery2048.encoded_length) {
-            return error.InvalidSignature;
-        }
-        const encoded_signature = signature[0..Montgomery2048.encoded_length].*;
-        const signature_limbs = Montgomery2048.decode(&encoded_signature);
-        if (!Montgomery2048.lessThan(
-            signature_limbs,
-            self.context.modulus,
-        )) return error.InvalidSignature;
-        const recovered_limbs = self.context.pow65537(signature_limbs);
-        var encoded_message: [Montgomery2048.encoded_length]u8 = undefined;
-        Montgomery2048.encode(recovered_limbs, &encoded_message);
+        var encoded_buffer: [Montgomery4096.encoded_length]u8 = undefined;
+        const encoded_message = try self.recoverEncodedMessage(
+            signature,
+            &encoded_buffer,
+        );
 
         const digest_info_prefix: []const u8 = &switch (Hash) {
             Sha224 => .{
@@ -283,7 +315,7 @@ pub const PreparedPublicKey = struct {
         if (!std.crypto.timing_safe.eql(
             [Hash.digest_length]u8,
             digest,
-            encoded_message[encoded_message.len - Hash.digest_length ..].*,
+            encoded_message[encoded_message.len - Hash.digest_length ..][0..Hash.digest_length].*,
         )) return error.InvalidSignature;
     }
 };
@@ -661,6 +693,20 @@ pub const PrivateKey = struct {
 };
 
 pub const PreparedPrivateKey = struct {
+    const ExtendedMontgomery = union(enum) {
+        none,
+        bits3072: struct {
+            prime1: Montgomery1536,
+            prime2: Montgomery1536,
+            modulus: Montgomery3072,
+        },
+        bits4096: struct {
+            prime1: Montgomery2048,
+            prime2: Montgomery2048,
+            modulus: Montgomery4096,
+        },
+    };
+
     key: PrivateKey,
     modulus: RsaModulus,
     prime1: PrimeModulus,
@@ -669,6 +715,7 @@ pub const PreparedPrivateKey = struct {
     q_full: RsaFieldElement,
     prime1_1024: ?Montgomery1024,
     prime2_1024: ?Montgomery1024,
+    extended_mont: ExtendedMontgomery,
 
     pub fn init(key: PrivateKey) Error!PreparedPrivateKey {
         const modulus = RsaModulus.fromBytes(key.modulus, .big) catch
@@ -702,6 +749,25 @@ pub const PreparedPrivateKey = struct {
             key.prime2,
             .big,
         ) catch return error.InvalidPrivateKey;
+        const extended_mont: ExtendedMontgomery = switch (key.modulus.len) {
+            Montgomery3072.encoded_length => if (key.prime1.len <= Montgomery1536.encoded_length and
+                key.prime2.len <= Montgomery1536.encoded_length) .{
+                .bits3072 = .{
+                    .prime1 = try Montgomery1536.initPrime(key.prime1),
+                    .prime2 = try Montgomery1536.initPrime(key.prime2),
+                    .modulus = try Montgomery3072.init(key.modulus),
+                },
+            } else .none,
+            Montgomery4096.encoded_length => if (key.prime1.len <= Montgomery2048.encoded_length and
+                key.prime2.len <= Montgomery2048.encoded_length) .{
+                .bits4096 = .{
+                    .prime1 = try Montgomery2048.initPrime(key.prime1),
+                    .prime2 = try Montgomery2048.initPrime(key.prime2),
+                    .modulus = try Montgomery4096.init(key.modulus),
+                },
+            } else .none,
+            else => .none,
+        };
         var prepared = PreparedPrivateKey{
             .key = key,
             .modulus = modulus,
@@ -717,6 +783,7 @@ pub const PreparedPrivateKey = struct {
                 try Montgomery1024.init(key.prime2)
             else
                 null,
+            .extended_mont = extended_mont,
         };
         errdefer prepared.deinit();
         try validateKeyConsistency(&prepared);
@@ -724,7 +791,8 @@ pub const PreparedPrivateKey = struct {
     }
 
     pub fn deinit(self: *PreparedPrivateKey) void {
-        std.crypto.secureZero(PreparedPrivateKey, self[0..1]);
+        std.crypto.secureZero(u8, std.mem.asBytes(self));
+        self.* = undefined;
     }
 
     pub fn signatureLength(self: *const PreparedPrivateKey) usize {
@@ -1434,6 +1502,21 @@ fn privateOperation(
         return signature;
     }
 
+    switch (private_key.extended_mont) {
+        .none => {},
+        inline else => |*ctx| {
+            return privateOperationExtended(
+                @TypeOf(ctx.prime1),
+                @TypeOf(ctx.modulus),
+                private_key,
+                &ctx.prime1,
+                &ctx.prime2,
+                &ctx.modulus,
+                message,
+            );
+        },
+    }
+
     const message_mod_p = p.reduce(message.v);
     const message_mod_q = q.reduce(message.v);
     var m1 = p.powWithEncodedExponent(
@@ -1479,6 +1562,106 @@ fn privateOperation(
         m2_full,
     );
     try verifyPrivateResultGeneric(private_key, signature, message);
+    return signature;
+}
+
+fn privateOperationExtended(
+    comptime PrimeMont: type,
+    comptime FullMont: type,
+    private_key: *const PreparedPrivateKey,
+    prime1_mont: *const PrimeMont,
+    prime2_mont: *const PrimeMont,
+    full_mont: *const FullMont,
+    message: RsaFieldElement,
+) Error!RsaFieldElement {
+    const modulus = private_key.modulus;
+    const p = private_key.prime1;
+    const q = private_key.prime2;
+
+    const message_mod_p = p.reduce(message.v);
+    const message_mod_q = q.reduce(message.v);
+    var p_base: [PrimeMont.encoded_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &p_base);
+    message_mod_p.toBytes(p_base[0..private_key.key.prime1.len], .big) catch
+        return error.InvalidPrivateKey;
+    var q_base: [PrimeMont.encoded_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &q_base);
+    message_mod_q.toBytes(q_base[0..private_key.key.prime2.len], .big) catch
+        return error.InvalidPrivateKey;
+
+    var m1_limbs = try prime1_mont.powSecret(
+        p_base[0..private_key.key.prime1.len],
+        private_key.key.exponent1,
+    );
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&m1_limbs));
+    var m2_limbs = try prime2_mont.powSecret(
+        q_base[0..private_key.key.prime2.len],
+        private_key.key.exponent2,
+    );
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&m2_limbs));
+
+    var m1_bytes: [PrimeMont.encoded_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &m1_bytes);
+    PrimeMont.encode(m1_limbs, &m1_bytes);
+    var m1 = PrimeFieldElement.fromBytes(
+        p,
+        m1_bytes[PrimeMont.encoded_length - private_key.key.prime1.len ..],
+        .big,
+    ) catch return error.InvalidPrivateKey;
+    defer std.crypto.secureZero(PrimeFieldElement, (&m1)[0..1]);
+
+    var m2_bytes: [PrimeMont.encoded_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &m2_bytes);
+    PrimeMont.encode(m2_limbs, &m2_bytes);
+    var m2 = PrimeFieldElement.fromBytes(
+        q,
+        m2_bytes[PrimeMont.encoded_length - private_key.key.prime2.len ..],
+        .big,
+    ) catch return error.InvalidPrivateKey;
+    defer std.crypto.secureZero(PrimeFieldElement, (&m2)[0..1]);
+
+    const m2_mod_p = p.reduce(m2.v);
+    var h = p.mul(
+        p.sub(m1, m2_mod_p),
+        private_key.q_inverse_mod_p,
+    );
+    defer std.crypto.secureZero(PrimeFieldElement, (&h)[0..1]);
+
+    var h_bytes: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &h_bytes);
+    h.toBytes(h_bytes[0..private_key.key.prime1.len], .big) catch
+        return error.InvalidPrivateKey;
+    const h_full = RsaFieldElement.fromBytes(
+        modulus,
+        h_bytes[0..private_key.key.prime1.len],
+        .big,
+    ) catch return error.InvalidPrivateKey;
+    const m2_full = RsaFieldElement.fromBytes(
+        modulus,
+        m2_bytes[PrimeMont.encoded_length - private_key.key.prime2.len ..],
+        .big,
+    ) catch return error.InvalidPrivateKey;
+    const signature = modulus.add(
+        modulus.mul(private_key.q_full, h_full),
+        m2_full,
+    );
+    if (std.mem.eql(u8, private_key.key.public_exponent, "\x01\x00\x01")) {
+        var sig_bytes: [FullMont.encoded_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &sig_bytes);
+        signature.toBytes(&sig_bytes, .big) catch
+            return error.InvalidPrivateKey;
+        const recovered_limbs = full_mont.pow65537(FullMont.decode(&sig_bytes));
+        var msg_bytes: [FullMont.encoded_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &msg_bytes);
+        message.toBytes(&msg_bytes, .big) catch
+            return error.InvalidPrivateKey;
+        if (!FullMont.equal(recovered_limbs, FullMont.decode(&msg_bytes))) {
+            return error.InvalidPrivateKey;
+        }
+    } else {
+        @branchHint(.unlikely);
+        try verifyPrivateResultGeneric(private_key, signature, message);
+    }
     return signature;
 }
 
@@ -2709,6 +2892,88 @@ test "constrained RSA-PSS PKCS8 keys preserve signing restrictions" {
         error.KeyAlgorithmMismatch,
         prepared.signPkcs1v15Sha384(message, &signature),
     );
+}
+
+test "RSA-3072 and RSA-4096 Montgomery arithmetic matches generic finite field" {
+    inline for (.{ Montgomery1536, Montgomery2048 }) |PrimeMont| {
+        var prime_bytes: [PrimeMont.encoded_length]u8 = undefined;
+        for (&prime_bytes, 0..) |*byte, index| {
+            byte.* = @truncate((index * 73 + 0x5d) ^ 0xa3);
+        }
+        prime_bytes[0] |= 0x80;
+        prime_bytes[prime_bytes.len - 1] |= 1;
+
+        const specialized = try PrimeMont.initPrime(&prime_bytes);
+        const generic = try PrimeModulus.fromBytes(&prime_bytes, .big);
+
+        var exponent: [PrimeMont.encoded_length]u8 = undefined;
+        for (&exponent, 0..) |*byte, index| {
+            byte.* = @truncate((index * 131 + 0x19) ^ 0x4c);
+        }
+        exponent[0] &= 0x3f;
+        exponent[exponent.len - 1] |= 1;
+
+        var base: [PrimeMont.encoded_length]u8 = undefined;
+        for (&base, 0..) |*byte, index| {
+            byte.* = @truncate((index * 29 + 0x71) ^ 0x3a);
+        }
+        base[0] &= 0x7f;
+
+        const generic_base = try PrimeFieldElement.fromBytes(generic, &base, .big);
+        const expected = try generic.powWithEncodedExponent(
+            generic_base,
+            &exponent,
+            .big,
+        );
+        var expected_bytes: [PrimeMont.encoded_length]u8 = undefined;
+        try expected.toBytes(&expected_bytes, .big);
+
+        const actual = try specialized.powSecret(&base, &exponent);
+        var actual_bytes: [PrimeMont.encoded_length]u8 = undefined;
+        PrimeMont.encode(actual, &actual_bytes);
+        try std.testing.expectEqualSlices(u8, &expected_bytes, &actual_bytes);
+    }
+
+    inline for (.{ Montgomery3072, Montgomery4096 }) |FullMont| {
+        var modulus_bytes: [FullMont.encoded_length]u8 = undefined;
+        for (&modulus_bytes, 0..) |*byte, index| {
+            byte.* = @truncate((index * 97 + 0x3b) ^ 0x65);
+        }
+        modulus_bytes[0] |= 0x80;
+        modulus_bytes[modulus_bytes.len - 1] |= 1;
+
+        const specialized = try FullMont.init(&modulus_bytes);
+        const generic = try RsaModulus.fromBytes(&modulus_bytes, .big);
+
+        var input: [FullMont.encoded_length]u8 = undefined;
+        for (&input, 0..) |*byte, index| {
+            byte.* = @truncate((index * 43 + 0x11) ^ 0x9e);
+        }
+        input[0] &= 0x7f;
+
+        const generic_input = try RsaFieldElement.fromBytes(generic, &input, .big);
+        const expected = try generic.powWithEncodedPublicExponent(
+            generic_input,
+            "\x01\x00\x01",
+            .big,
+        );
+        var expected_bytes: [FullMont.encoded_length]u8 = undefined;
+        try expected.toBytes(&expected_bytes, .big);
+
+        const actual = specialized.pow65537(FullMont.decode(&input));
+        var actual_bytes: [FullMont.encoded_length]u8 = undefined;
+        FullMont.encode(actual, &actual_bytes);
+        try std.testing.expectEqualSlices(u8, &expected_bytes, &actual_bytes);
+
+        const prepared_public = try PreparedPublicKey.init(
+            "\x01\x00\x01",
+            &modulus_bytes,
+        );
+        try std.testing.expectEqual(
+            FullMont.encoded_length * 8,
+            prepared_public.modulus_bits,
+        );
+    }
 }
 
 fn decodeHex(comptime encoded: []const u8) [encoded.len / 2]u8 {

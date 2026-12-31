@@ -952,7 +952,14 @@ fn PreparedSignerWideImpl(
                         @ptrCast(@alignCast(&w0.ps[row].cs)),
                     );
                     normalizeSignedPolyInPlace(&w0.ps[row]);
-                    decompose32Poly(&w1.ps[row], &w0.ps[row]);
+                    if (comptime mldsa_arm64.enabled) {
+                        mldsa_arm64.decompose32(
+                            @ptrCast(@alignCast(&w1.ps[row].cs)),
+                            @ptrCast(@alignCast(&w0.ps[row].cs)),
+                        );
+                    } else {
+                        decompose32Poly(&w1.ps[row], &w0.ps[row]);
+                    }
                     packW1High19(
                         &w1.ps[row],
                         signature[challenge_bytes + row * 128 ..][0..128],
@@ -3201,6 +3208,44 @@ test "ARM64 ML-DSA-44 decomposition matches scalar coefficients" {
             @as(i32, @bitCast(low.cs[index])),
         );
     }
+}
+
+test "ARM64 ML-DSA-65/87 decompose matches scalar output" {
+    if (comptime !mldsa_arm64.enabled) return error.SkipZigTest;
+    var high: Poly align(32) = undefined;
+    var low: Poly align(32) = undefined;
+    var scalar_high: Poly align(32) = undefined;
+    var scalar_low: Poly align(32) = undefined;
+    const boundaries = [_]u32{
+        0,
+        1,
+        261_887,
+        261_888,
+        261_889,
+        523_775,
+        523_776,
+        523_777,
+        8_118_527,
+        8_118_528,
+        8_118_529,
+        8_380_415,
+        8_380_416,
+    };
+    for (&low.cs, &scalar_low.cs, 0..) |*arm_coeff, *scalar_coeff, index| {
+        const value: u32 = if (index < boundaries.len)
+            boundaries[index]
+        else
+            @intCast((@as(u64, index) * 524_287 + 131_101) % modulus);
+        arm_coeff.* = value;
+        scalar_coeff.* = value;
+    }
+    decompose32Poly(&scalar_high, &scalar_low);
+    mldsa_arm64.decompose32(
+        @ptrCast(@alignCast(&high.cs)),
+        @ptrCast(@alignCast(&low.cs)),
+    );
+    try std.testing.expectEqualSlices(u32, &scalar_high.cs, &high.cs);
+    try std.testing.expectEqualSlices(u32, &scalar_low.cs, &low.cs);
 }
 
 test "ARM64 ML-DSA-44 use-hint matches scalar packed output" {

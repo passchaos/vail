@@ -659,7 +659,7 @@ fn Kyber(comptime p: Params) type {
                 var rh: V = undefined;
                 var e1: V = undefined;
                 var e2: Poly = undefined;
-                if (comptime native_avx2 and (p.k == 2 or p.k == 3)) {
+                if (comptime native_k and keccak4.enabled and (p.k == 2 or p.k == 3)) {
                     sampleEncryptionNoise(p.k, p.eta1, seed, &rh, &e1, &e2);
                     rh.nttAssign();
                     rh.barrettReduceAssign();
@@ -856,6 +856,19 @@ fn Kyber(comptime p: Params) type {
                 defer crypto_memory.zeroAligned32(&secret_and_error);
                 sk.sh.ps = secret_and_error.ps[0..2].*;
                 eh.ps = secret_and_error.ps[2..4].*;
+            } else if (comptime p.k == 3 and native_arm64 and keccak4.two_way_enabled) {
+                var first = keccak4.shake256Noise(sigma, 0);
+                defer crypto.secureZero(u8, mem.asBytes(&first));
+                var second = keccak4.shake256Noise2(sigma, 4);
+                defer crypto.secureZero(u8, mem.asBytes(&second));
+                inline for (0..3) |i| {
+                    cbdEta2(&sk.sh.ps[i], &first[i]);
+                    mlkem_arm64.ntt(&sk.sh.ps[i].cs);
+                }
+                cbdEta2(&eh.ps[0], &first[3]);
+                cbdEta2(&eh.ps[1], &second[0]);
+                cbdEta2(&eh.ps[2], &second[1]);
+                inline for (0..3) |i| mlkem_arm64.ntt(&eh.ps[i].cs);
             } else {
                 V.noiseNttInto(&sk.sh, p.eta1, 0, sigma, false);
                 V.noiseNttInto(&eh, p.eta1, p.k, sigma, false);
@@ -1666,8 +1679,8 @@ const Poly = struct {
             h.squeeze(&buf);
         }
 
-        if (comptime eta == 2 and mlkem_avx2.enabled) {
-            mlkem_avx2.cbdEta2(&ret.cs, &buf);
+        if (comptime eta == 2) {
+            cbdEta2(ret, &buf);
             return;
         }
 
@@ -1985,15 +1998,29 @@ fn PolyVec(comptime k: u8) type {
             nonce: u8,
             seed: *const [32]u8,
         ) void {
-            if (comptime mlkem_avx2.enabled and (k >= 2 and k <= 4) and eta == 2 and keccak4.enabled) {
-                var expanded = keccak4.shake256Noise(seed, nonce);
+            if (comptime (mlkem_avx2.enabled or mlkem_arm64.enabled) and
+                k == 2 and eta == 2 and keccak4.two_way_enabled)
+            {
+                var expanded = keccak4.shake256Noise2(seed, nonce);
                 defer crypto.secureZero(u8, mem.asBytes(&expanded));
-                inline for (0..k) |i| {
-                    mlkem_avx2.cbdEta2(&output.ps[i].cs, &expanded[i]);
+                inline for (0..2) |i| {
+                    cbdEta2(&output.ps[i], &expanded[i]);
                 }
                 return;
             }
-            if (comptime mlkem_avx2.enabled and k == 4 and eta == 3 and keccak4.enabled) {
+            if (comptime (mlkem_avx2.enabled or mlkem_arm64.enabled) and
+                (k >= 2 and k <= 4) and eta == 2 and keccak4.enabled)
+            {
+                var expanded = keccak4.shake256Noise(seed, nonce);
+                defer crypto.secureZero(u8, mem.asBytes(&expanded));
+                inline for (0..k) |i| {
+                    cbdEta2(&output.ps[i], &expanded[i]);
+                }
+                return;
+            }
+            if (comptime (mlkem_avx2.enabled or mlkem_arm64.enabled) and
+                k == 4 and eta == 3 and keccak4.enabled)
+            {
                 var expanded = keccak4.shake256NoiseEta3(seed, nonce);
                 defer crypto.secureZero(u8, mem.asBytes(&expanded));
                 inline for (0..k) |i| {
@@ -2201,6 +2228,35 @@ fn PolyVec(comptime k: u8) type {
     };
 }
 
+fn cbdEta2(output: *Poly, bytes: *const [keccak4.noise_output_length]u8) void {
+    if (comptime mlkem_avx2.enabled) {
+        mlkem_avx2.cbdEta2(&output.cs, bytes);
+        return;
+    }
+    const V16u8 = @Vector(16, u8);
+    const V16i16 = @Vector(16, i16);
+    const mask_55: V16u8 = @splat(0x55);
+    const mask_03: V16u8 = @splat(0x03);
+    const shift_1: V16u8 = @splat(1);
+    const shift_2: V16u8 = @splat(2);
+    const shift_4: V16u8 = @splat(4);
+    const shift_6: V16u8 = @splat(6);
+    const interleave_lo = [16]i32{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 };
+    const interleave_hi = [16]i32{ 8, -9, 9, -10, 10, -11, 11, -12, 12, -13, 13, -14, 14, -15, 15, -16 };
+    for (0..8) |block| {
+        const raw: V16u8 = bytes[block * 16 ..][0..16].*;
+        const d = (raw & mask_55) + ((raw >> shift_1) & mask_55);
+        const even_a: V16i16 = @intCast(d & mask_03);
+        const even_b: V16i16 = @intCast((d >> shift_2) & mask_03);
+        const even = even_a - even_b;
+        const odd_a: V16i16 = @intCast((d >> shift_4) & mask_03);
+        const odd_b: V16i16 = @intCast(d >> shift_6);
+        const odd = odd_a - odd_b;
+        output.cs[block * 32 ..][0..16].* = @shuffle(i16, even, odd, interleave_lo);
+        output.cs[block * 32 + 16 ..][0..16].* = @shuffle(i16, even, odd, interleave_hi);
+    }
+}
+
 fn cbdEta3(output: *Poly, bytes: *const [keccak4.noise_eta3_output_length]u8) void {
     const mask: u32 = 0x0024_9249;
     for (0..64) |index| {
@@ -2230,33 +2286,36 @@ fn sampleEncryptionNoise(
 ) void {
     comptime assert(k == 2 or k == 3);
     comptime assert((k == 2 and eta1 == 3) or (k == 3 and eta1 == 2));
-    if (comptime mlkem_avx2.enabled and keccak4.enabled and k == 2 and eta1 == 3) {
+    const batched = (mlkem_avx2.enabled or mlkem_arm64.enabled) and keccak4.enabled;
+    if (comptime batched and k == 2 and eta1 == 3) {
         var expanded = keccak4.shake256NoiseEta3(seed, 0);
         defer crypto.secureZero(u8, mem.asBytes(&expanded));
         cbdEta3(&r.ps[0], &expanded[0]);
         cbdEta3(&r.ps[1], &expanded[1]);
-        mlkem_avx2.cbdEta2(&e1.ps[0].cs, expanded[2][0..keccak4.noise_output_length]);
-        mlkem_avx2.cbdEta2(&e1.ps[1].cs, expanded[3][0..keccak4.noise_output_length]);
+        cbdEta2(&e1.ps[0], expanded[2][0..keccak4.noise_output_length]);
+        cbdEta2(&e1.ps[1], expanded[3][0..keccak4.noise_output_length]);
         Poly.noiseInto(eta2, 4, seed, e2);
         return;
     }
-    if (comptime mlkem_avx2.enabled and keccak4.enabled and k == 3 and eta1 == 2) {
+    if (comptime batched and k == 3 and eta1 == 2) {
         var first = keccak4.shake256Noise(seed, 0);
         defer crypto.secureZero(u8, mem.asBytes(&first));
         var second = keccak4.shake256Noise(seed, 4);
         defer crypto.secureZero(u8, mem.asBytes(&second));
-        inline for (0..3) |i| mlkem_avx2.cbdEta2(&r.ps[i].cs, &first[i]);
-        mlkem_avx2.cbdEta2(&e1.ps[0].cs, &first[3]);
-        mlkem_avx2.cbdEta2(&e1.ps[1].cs, &second[0]);
-        mlkem_avx2.cbdEta2(&e1.ps[2].cs, &second[1]);
-        mlkem_avx2.cbdEta2(&e2.cs, &second[2]);
+        inline for (0..3) |i| cbdEta2(&r.ps[i], &first[i]);
+        cbdEta2(&e1.ps[0], &first[3]);
+        cbdEta2(&e1.ps[1], &second[0]);
+        cbdEta2(&e1.ps[2], &second[1]);
+        cbdEta2(e2, &second[2]);
         return;
     }
     unreachable;
 }
 
 test "batched encryption noise matches independent streams" {
-    if (comptime !mlkem_avx2.enabled or !keccak4.enabled) return error.SkipZigTest;
+    if (comptime (!mlkem_avx2.enabled and !mlkem_arm64.enabled) or !keccak4.enabled) {
+        return error.SkipZigTest;
+    }
 
     const seed = [_]u8{0x93} ** 32;
     inline for (.{ .{ 2, 3 }, .{ 3, 2 } }) |parameters| {

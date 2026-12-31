@@ -74,6 +74,10 @@ extern fn vailMldsaCheckNormArm64(
     data: *align(32) const [256]i32,
     bound: i32,
 ) callconv(.c) c_int;
+extern fn vailMldsaDecompose32Arm64(
+    high: *align(32) [256]i32,
+    low: *align(32) [256]i32,
+) callconv(.c) void;
 extern fn vailMldsaDecompose88Arm64(
     high: *align(32) [256]i32,
     low: *align(32) [256]i32,
@@ -208,6 +212,14 @@ pub fn unpackZ19(
 pub fn exceeds(data: *align(32) const [256]u32, bound: i32) bool {
     if (comptime !enabled) @compileError("ARM64 ML-DSA norm check is unavailable");
     return vailMldsaCheckNormArm64(@ptrCast(data), bound) != 0;
+}
+
+pub fn decompose32(
+    high: *align(32) [256]u32,
+    low: *align(32) [256]u32,
+) void {
+    if (comptime !enabled) @compileError("ARM64 ML-DSA decomposition is unavailable");
+    vailMldsaDecompose32Arm64(@ptrCast(high), @ptrCast(low));
 }
 
 pub fn decompose88(

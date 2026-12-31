@@ -22,9 +22,23 @@ pub const enabled = asm_compat.arm64_native and
 
 const hwcap_sha512: usize = 1 << 21;
 
-fn hasSha512() bool {
+var cached_linux_sha512 = std.atomic.Value(u8).init(0);
+
+fn detectLinuxSha512() bool {
+    @branchHint(.cold);
+    const supported = (std.os.linux.getauxval(std.elf.AT_HWCAP) & hwcap_sha512) != 0;
+    cached_linux_sha512.store(if (supported) 2 else 1, .monotonic);
+    return supported;
+}
+
+inline fn hasSha512() bool {
     if (comptime builtin.os.tag == .linux) {
-        return (std.os.linux.getauxval(std.elf.AT_HWCAP) & hwcap_sha512) != 0;
+        if (comptime std.Target.aarch64.featureSetHas(builtin.cpu.features, .sha3)) {
+            return true;
+        }
+        const state = cached_linux_sha512.load(.monotonic);
+        if (state != 0) return state == 2;
+        return detectLinuxSha512();
     }
     return true;
 }

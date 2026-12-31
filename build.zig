@@ -393,6 +393,7 @@ const arm64_asm_paths = [_][]const u8{
     "src/crypto/kex/x25519_arm64.S",
     "src/crypto/kex/x25519_base_arm64.S",
     "src/crypto/pq/mldsa/chknorm_arm64.S",
+    "src/crypto/pq/mldsa/decompose_32_arm64.S",
     "src/crypto/pq/mldsa/decompose_88_arm64.S",
     "src/crypto/pq/mldsa/intt_arm64.S",
     "src/crypto/pq/mldsa/ntt_arm64.S",

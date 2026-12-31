@@ -12,3 +12,8 @@ pub fn permute(states: *[4][25]u64, constants: *const [24]u64) void {
     sha3_two_way.permute2(@ptrCast(&states[0]), constants);
     sha3_two_way.permute2(@ptrCast(&states[2]), constants);
 }
+
+pub fn permute2(states: *[2][25]u64, constants: *const [24]u64) void {
+    if (comptime !enabled) @compileError("ARM64 two-way Keccak is unavailable");
+    sha3_two_way.permute2(@ptrCast(&states[0]), constants);
+}

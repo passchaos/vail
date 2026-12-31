@@ -44,7 +44,11 @@ pub const Montgomery1024 = struct {
         first: Limbs,
         second: Limbs,
     };
-    pub const PairWorkspace = struct {
+    pub const PairWorkspace = if (rsa_mont_arm64.enabled) struct {
+        pub fn reset(_: *PairWorkspace) void {}
+
+        pub fn clear(_: *PairWorkspace) void {}
+    } else struct {
         first: [limb_count + 2]u64 = [_]u64{0} ** (limb_count + 2),
         second: [limb_count + 2]u64 = [_]u64{0} ** (limb_count + 2),
 
@@ -57,7 +61,9 @@ pub const Montgomery1024 = struct {
             std.crypto.secureZero(PairWorkspace, self[0..1]);
         }
     };
-    pub const ProductPairWorkspace = struct {
+    pub const ProductPairWorkspace = if (rsa_mont_arm64.enabled) struct {
+        pub fn clear(_: *ProductPairWorkspace) void {}
+    } else struct {
         first: [2 * limb_count + 1]u64 =
             [_]u64{0} ** (2 * limb_count + 1),
         second: [2 * limb_count + 1]u64 =
@@ -130,7 +136,7 @@ pub const Montgomery1024 = struct {
         defer std.crypto.secureZero(u8, std.mem.asBytes(&result));
         for (exponent) |byte| {
             inline for ([_]u3{ 4, 0 }) |shift| {
-                inline for (0..4) |_| result = self.mul(result, result);
+                inline for (0..4) |_| result = self.square(result);
                 var selected = selectTable(
                     table.len,
                     &table,
@@ -338,6 +344,20 @@ pub const Montgomery1024 = struct {
 
     pub fn fromMontgomery(self: *const Montgomery1024, value: Limbs) Limbs {
         return self.mul(value, one());
+    }
+
+    pub fn square(self: *const Montgomery1024, a: Limbs) Limbs {
+        if (comptime rsa_mont_arm64.enabled) {
+            var result: Limbs = undefined;
+            rsa_mont_arm64.square(
+                &result,
+                &a,
+                &self.modulus,
+                &self.negative_inverse,
+            );
+            return result;
+        }
+        return self.mul(a, a);
     }
 
     pub fn mul(self: *const Montgomery1024, a: Limbs, b: Limbs) Limbs {
@@ -1547,199 +1567,334 @@ comptime {
     }
 }
 
-/// Full-width Montgomery arithmetic for the common RSA-2048 public exponent
-/// 65537. This keeps the mandatory post-CRT fault check on the specialized
-/// fixed-limb path instead of re-entering the generic finite-field engine.
-pub const Montgomery2048 = struct {
-    pub const limb_count = 32;
-    pub const encoded_length = limb_count * @sizeOf(u64);
-    pub const Limbs = [limb_count]u64;
+/// Fixed-width Montgomery arithmetic for RSA-1536/2048/3072/4096 moduli and
+/// CRT primes. All supported widths (24, 32, 48, 64 limbs) are multiples of 8
+/// limbs, so ARM64 dispatches straight to the 8-way squaring and 4-way
+/// multiplication kernels in `armv8_mont_arm64.S`.
+pub fn MontgomeryFixed(comptime limbs: usize) type {
+    return struct {
+        const Self = @This();
+        pub const limb_count = limbs;
+        pub const encoded_length = limb_count * @sizeOf(u64);
+        pub const Limbs = [limb_count]u64;
 
-    modulus: Limbs,
-    negative_inverse: u64,
-    r_squared: Limbs,
+        modulus: Limbs,
+        negative_inverse: u64,
+        r_squared: Limbs,
 
-    pub fn init(modulus_bytes: []const u8) Error!Montgomery2048 {
-        if (modulus_bytes.len != encoded_length or
-            (modulus_bytes[modulus_bytes.len - 1] & 1) == 0)
-        {
-            return error.InvalidPrivateKey;
+        pub fn init(modulus_bytes: []const u8) Error!Self {
+            if (modulus_bytes.len != encoded_length or
+                (modulus_bytes[modulus_bytes.len - 1] & 1) == 0)
+            {
+                return error.InvalidPrivateKey;
+            }
+            return initUncheckedLength(modulus_bytes);
         }
-        const modulus = decode(modulus_bytes);
-        if (isZero(modulus)) return error.InvalidPrivateKey;
 
-        var inverse: u64 = 1;
-        inline for (0..6) |_| {
-            inverse *%= 2 -% modulus[0] *% inverse;
+        pub fn initPrime(modulus_bytes: []const u8) Error!Self {
+            if (modulus_bytes.len == 0 or
+                modulus_bytes.len > encoded_length or
+                (modulus_bytes[modulus_bytes.len - 1] & 1) == 0)
+            {
+                return error.InvalidPrivateKey;
+            }
+            return initUncheckedLength(modulus_bytes);
         }
-        var r_squared = one();
-        for (0..2 * limb_count * @bitSizeOf(u64)) |_| {
-            r_squared = doubleMod(r_squared, modulus);
+
+        fn initUncheckedLength(modulus_bytes: []const u8) Error!Self {
+            const modulus = decode(modulus_bytes);
+            if (isZero(modulus)) return error.InvalidPrivateKey;
+
+            var inverse: u64 = 1;
+            inline for (0..6) |_| {
+                inverse *%= 2 -% modulus[0] *% inverse;
+            }
+            var r_squared = one();
+            for (0..2 * limb_count * @bitSizeOf(u64)) |_| {
+                r_squared = doubleMod(r_squared, modulus);
+            }
+            return .{
+                .modulus = modulus,
+                .negative_inverse = 0 -% inverse,
+                .r_squared = r_squared,
+            };
         }
-        return .{
-            .modulus = modulus,
-            .negative_inverse = 0 -% inverse,
-            .r_squared = r_squared,
-        };
-    }
 
-    pub fn pow65537(self: *const Montgomery2048, base: Limbs) Limbs {
-        std.debug.assert(lessThan(base, self.modulus));
-        var base_montgomery = self.mul(base, self.r_squared);
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&base_montgomery));
-        var result = base_montgomery;
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&result));
-        inline for (0..16) |_| result = self.mul(result, result);
-        result = self.mul(result, base_montgomery);
-        return self.mul(result, one());
-    }
+        pub fn pow65537(self: *const Self, base: Limbs) Limbs {
+            std.debug.assert(lessThan(base, self.modulus));
+            var base_montgomery = self.mul(base, self.r_squared);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&base_montgomery));
+            var result = base_montgomery;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&result));
+            inline for (0..16) |_| result = self.square(result);
+            result = self.mul(result, base_montgomery);
+            return self.mul(result, one());
+        }
 
-    pub fn mul(self: *const Montgomery2048, a: Limbs, b: Limbs) Limbs {
-        if (comptime rsa_mont_arm64.enabled) {
-            var result: Limbs = undefined;
-            rsa_mont_arm64.mul(
-                &result,
-                &a,
-                &b,
-                &self.modulus,
-                &self.negative_inverse,
+        pub fn powSecret(
+            self: *const Self,
+            base_bytes: []const u8,
+            exponent_bytes: []const u8,
+        ) Error!Limbs {
+            if (base_bytes.len > encoded_length or
+                exponent_bytes.len > encoded_length or
+                exponent_bytes.len == 0)
+            {
+                return error.InvalidPrivateKey;
+            }
+            const base = decode(base_bytes);
+            if (!lessThan(base, self.modulus)) return error.InvalidPrivateKey;
+
+            var exponent = [_]u8{0} ** encoded_length;
+            defer std.crypto.secureZero(u8, &exponent);
+            @memcpy(exponent[encoded_length - exponent_bytes.len ..], exponent_bytes);
+
+            var table: [32]Limbs = undefined;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&table));
+            table[0] = self.mul(one(), self.r_squared);
+            table[1] = self.mul(base, self.r_squared);
+            for (1..table.len / 2) |index| {
+                table[2 * index] = self.square(table[index]);
+                table[2 * index + 1] = self.mul(table[2 * index], table[1]);
+            }
+
+            const total_bits = encoded_length * 8;
+            const initial_bits: usize = if (total_bits % 5 == 0) 5 else total_bits % 5;
+            var result = selectTable(
+                table.len,
+                &table,
+                readBits(&exponent, 0, initial_bits),
             );
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&result));
+
+            var bit_offset: usize = initial_bits;
+            while (bit_offset < total_bits) : (bit_offset += 5) {
+                inline for (0..5) |_| result = self.square(result);
+                var selected = selectTable(
+                    table.len,
+                    &table,
+                    readBits(&exponent, bit_offset, 5),
+                );
+                result = self.mul(result, selected);
+                std.crypto.secureZero(u8, std.mem.asBytes(&selected));
+            }
+            return self.mul(result, one());
+        }
+
+        pub fn square(self: *const Self, a: Limbs) Limbs {
+            if (comptime rsa_mont_arm64.enabled) {
+                var result: Limbs = undefined;
+                rsa_mont_arm64.square(
+                    &result,
+                    &a,
+                    &self.modulus,
+                    &self.negative_inverse,
+                );
+                return result;
+            }
+            return self.mul(a, a);
+        }
+
+        pub fn mul(self: *const Self, a: Limbs, b: Limbs) Limbs {
+            if (comptime rsa_mont_arm64.enabled) {
+                var result: Limbs = undefined;
+                rsa_mont_arm64.mul(
+                    &result,
+                    &a,
+                    &b,
+                    &self.modulus,
+                    &self.negative_inverse,
+                );
+                return result;
+            }
+            var intermediate = [_]u64{0} ** (limb_count + 2);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&intermediate));
+
+            for (0..limb_count) |i| {
+                var carry: u128 = 0;
+                if (comptime limb_count <= 32) {
+                    inline for (0..limb_count) |j| {
+                        const wide = @as(u128, a[j]) * b[i] +
+                            intermediate[j] + carry;
+                        intermediate[j] = @truncate(wide);
+                        carry = wide >> 64;
+                    }
+                } else {
+                    for (0..limb_count) |j| {
+                        const wide = @as(u128, a[j]) * b[i] +
+                            intermediate[j] + carry;
+                        intermediate[j] = @truncate(wide);
+                        carry = wide >> 64;
+                    }
+                }
+                const upper = @addWithOverflow(
+                    intermediate[limb_count],
+                    @as(u64, @truncate(carry)),
+                );
+                intermediate[limb_count] = upper[0];
+                intermediate[limb_count + 1] = upper[1];
+
+                const factor = intermediate[0] *% self.negative_inverse;
+                carry = 0;
+                if (comptime limb_count <= 32) {
+                    inline for (0..limb_count) |j| {
+                        const wide = @as(u128, factor) * self.modulus[j] +
+                            intermediate[j] + carry;
+                        if (j != 0) intermediate[j - 1] = @truncate(wide);
+                        carry = wide >> 64;
+                    }
+                } else {
+                    for (0..limb_count) |j| {
+                        const wide = @as(u128, factor) * self.modulus[j] +
+                            intermediate[j] + carry;
+                        if (j != 0) intermediate[j - 1] = @truncate(wide);
+                        carry = wide >> 64;
+                    }
+                }
+                const reduced_upper = @addWithOverflow(
+                    intermediate[limb_count],
+                    @as(u64, @truncate(carry)),
+                );
+                intermediate[limb_count - 1] = reduced_upper[0];
+                intermediate[limb_count] = intermediate[limb_count + 1] +%
+                    reduced_upper[1];
+                intermediate[limb_count + 1] = 0;
+            }
+
+            const unreduced: Limbs = intermediate[0..limb_count].*;
+            return self.reduceLimbs(unreduced, intermediate[limb_count]);
+        }
+
+        pub fn reduceLimbs(
+            self: *const Self,
+            unreduced_value: Limbs,
+            extra: u64,
+        ) Limbs {
+            var unreduced = unreduced_value;
+            var reduced: Limbs = undefined;
+            var borrow: u1 = 0;
+            for (0..limb_count) |index| {
+                const first = @subWithOverflow(unreduced[index], self.modulus[index]);
+                const second = @subWithOverflow(first[0], borrow);
+                reduced[index] = second[0];
+                borrow = first[1] | second[1];
+            }
+            const has_extra: u1 = @intFromBool(extra != 0);
+            const use_reduced = has_extra | (borrow ^ 1);
+            const mask = opaqueWord(0 -% @as(u64, use_reduced));
+            for (&unreduced, reduced) |*out, candidate| {
+                out.* = (candidate & mask) | (out.* & ~mask);
+            }
+            return unreduced;
+        }
+
+        fn selectTable(
+            comptime count: usize,
+            table: *const [count]Limbs,
+            index: u8,
+        ) Limbs {
+            var selected = [_]u64{0} ** limb_count;
+            for (table, 0..) |entry, candidate_index| {
+                const difference: u16 = index ^ @as(u8, @intCast(candidate_index));
+                const equal_flag: u1 = @truncate((difference -% 1) >> 8);
+                const mask = opaqueWord(0 -% @as(u64, equal_flag));
+                for (&selected, entry) |*out, limb| out.* |= limb & mask;
+            }
+            return selected;
+        }
+
+        fn readBits(
+            encoded: *const [encoded_length]u8,
+            bit_offset: usize,
+            comptime count: usize,
+        ) u8 {
+            var result: u8 = 0;
+            inline for (0..count) |relative| {
+                const position = bit_offset + relative;
+                const byte = encoded[position / 8];
+                const shift: u3 = @intCast(7 - position % 8);
+                result = (result << 1) | @as(u1, @truncate(byte >> shift));
+            }
             return result;
         }
-        var intermediate = [_]u64{0} ** (limb_count + 2);
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&intermediate));
 
-        for (0..limb_count) |i| {
-            var carry: u128 = 0;
-            inline for (0..limb_count) |j| {
-                const wide = @as(u128, a[j]) * b[i] +
-                    intermediate[j] + carry;
-                intermediate[j] = @truncate(wide);
-                carry = wide >> 64;
+        pub fn doubleMod(value: Limbs, modulus: Limbs) Limbs {
+            var doubled: Limbs = undefined;
+            var carry: u1 = 0;
+            for (value, 0..) |limb, index| {
+                const sum = @addWithOverflow(limb, limb);
+                doubled[index] = sum[0] | carry;
+                carry = sum[1];
             }
-            const upper = @addWithOverflow(
-                intermediate[limb_count],
-                @as(u64, @truncate(carry)),
-            );
-            intermediate[limb_count] = upper[0];
-            intermediate[limb_count + 1] = upper[1];
 
-            const factor = intermediate[0] *% self.negative_inverse;
-            carry = 0;
-            inline for (0..limb_count) |j| {
-                const wide = @as(u128, factor) * self.modulus[j] +
-                    intermediate[j] + carry;
-                if (j != 0) intermediate[j - 1] = @truncate(wide);
-                carry = wide >> 64;
+            var reduced: Limbs = undefined;
+            var borrow: u1 = 0;
+            for (0..limb_count) |index| {
+                const first = @subWithOverflow(doubled[index], modulus[index]);
+                const second = @subWithOverflow(first[0], borrow);
+                reduced[index] = second[0];
+                borrow = first[1] | second[1];
             }
-            const reduced_upper = @addWithOverflow(
-                intermediate[limb_count],
-                @as(u64, @truncate(carry)),
-            );
-            intermediate[limb_count - 1] = reduced_upper[0];
-            intermediate[limb_count] = intermediate[limb_count + 1] +%
-                reduced_upper[1];
-            intermediate[limb_count + 1] = 0;
-        }
-
-        const unreduced: Limbs = intermediate[0..limb_count].*;
-        return self.reduceLimbs(unreduced, intermediate[limb_count]);
-    }
-
-    pub fn reduceLimbs(
-        self: *const Montgomery2048,
-        unreduced_value: Limbs,
-        extra: u64,
-    ) Limbs {
-        var unreduced = unreduced_value;
-        var reduced: Limbs = undefined;
-        var borrow: u1 = 0;
-        for (0..limb_count) |index| {
-            const first = @subWithOverflow(unreduced[index], self.modulus[index]);
-            const second = @subWithOverflow(first[0], borrow);
-            reduced[index] = second[0];
-            borrow = first[1] | second[1];
-        }
-        const has_extra: u1 = @intFromBool(extra != 0);
-        const use_reduced = has_extra | (borrow ^ 1);
-        const mask = opaqueWord(0 -% @as(u64, use_reduced));
-        for (&unreduced, reduced) |*out, candidate| {
-            out.* = (candidate & mask) | (out.* & ~mask);
-        }
-        return unreduced;
-    }
-
-    pub fn doubleMod(value: Limbs, modulus: Limbs) Limbs {
-        var doubled: Limbs = undefined;
-        var carry: u1 = 0;
-        for (value, 0..) |limb, index| {
-            const sum = @addWithOverflow(limb, limb);
-            doubled[index] = sum[0] | carry;
-            carry = sum[1];
-        }
-
-        var reduced: Limbs = undefined;
-        var borrow: u1 = 0;
-        for (0..limb_count) |index| {
-            const first = @subWithOverflow(doubled[index], modulus[index]);
-            const second = @subWithOverflow(first[0], borrow);
-            reduced[index] = second[0];
-            borrow = first[1] | second[1];
-        }
-        const use_reduced = carry | (borrow ^ 1);
-        const mask = opaqueWord(0 -% @as(u64, use_reduced));
-        for (&doubled, reduced) |*out, candidate| {
-            out.* = (candidate & mask) | (out.* & ~mask);
-        }
-        return doubled;
-    }
-
-    pub fn decode(bytes: []const u8) Limbs {
-        var result = [_]u64{0} ** limb_count;
-        var source_end = bytes.len;
-        var destination: usize = 0;
-        while (source_end != 0) : (destination += 1) {
-            const source_start = source_end - @min(source_end, @sizeOf(u64));
-            var limb: u64 = 0;
-            for (bytes[source_start..source_end]) |byte| {
-                limb = (limb << 8) | byte;
+            const use_reduced = carry | (borrow ^ 1);
+            const mask = opaqueWord(0 -% @as(u64, use_reduced));
+            for (&doubled, reduced) |*out, candidate| {
+                out.* = (candidate & mask) | (out.* & ~mask);
             }
-            result[destination] = limb;
-            source_end = source_start;
+            return doubled;
         }
-        return result;
-    }
 
-    pub fn encode(value: Limbs, output: *[encoded_length]u8) void {
-        for (value, 0..) |limb, index| {
-            std.mem.writeInt(
-                u64,
-                output[encoded_length - (index + 1) * 8 ..][0..8],
-                limb,
-                .big,
-            );
+        pub fn decode(bytes: []const u8) Limbs {
+            var result = [_]u64{0} ** limb_count;
+            var source_end = bytes.len;
+            var destination: usize = 0;
+            while (source_end != 0) : (destination += 1) {
+                const source_start = source_end - @min(source_end, @sizeOf(u64));
+                var limb: u64 = 0;
+                for (bytes[source_start..source_end]) |byte| {
+                    limb = (limb << 8) | byte;
+                }
+                result[destination] = limb;
+                source_end = source_start;
+            }
+            return result;
         }
-    }
 
-    pub fn one() Limbs {
-        var value = [_]u64{0} ** limb_count;
-        value[0] = 1;
-        return value;
-    }
+        pub fn encode(value: Limbs, output: *[encoded_length]u8) void {
+            for (value, 0..) |limb, index| {
+                std.mem.writeInt(
+                    u64,
+                    output[encoded_length - (index + 1) * 8 ..][0..8],
+                    limb,
+                    .big,
+                );
+            }
+        }
 
-    pub fn isZero(value: Limbs) bool {
-        var combined: u64 = 0;
-        for (value) |limb| combined |= limb;
-        return combined == 0;
-    }
+        pub fn one() Limbs {
+            var value = [_]u64{0} ** limb_count;
+            value[0] = 1;
+            return value;
+        }
 
-    pub fn lessThan(a: Limbs, b: Limbs) bool {
-        return std.crypto.timing_safe.compare(u64, &a, &b, .little) == .lt;
-    }
+        pub fn isZero(value: Limbs) bool {
+            var combined: u64 = 0;
+            for (value) |limb| combined |= limb;
+            return combined == 0;
+        }
 
-    pub fn equal(a: Limbs, b: Limbs) bool {
-        var difference: u64 = 0;
-        for (a, b) |first, second| difference |= first ^ second;
-        return difference == 0;
-    }
-};
+        pub fn lessThan(a: Limbs, b: Limbs) bool {
+            return std.crypto.timing_safe.compare(u64, &a, &b, .little) == .lt;
+        }
+
+        pub fn equal(a: Limbs, b: Limbs) bool {
+            var difference: u64 = 0;
+            for (a, b) |first, second| difference |= first ^ second;
+            return difference == 0;
+        }
+    };
+}
+
+pub const Montgomery1536 = MontgomeryFixed(24);
+pub const Montgomery2048 = MontgomeryFixed(32);
+pub const Montgomery3072 = MontgomeryFixed(48);
+pub const Montgomery4096 = MontgomeryFixed(64);

@@ -169,9 +169,12 @@ pub fn PreparedHmac(comptime Hash: type) type {
     return struct {
         const Self = @This();
         const Digest = [Hash.digest_length]u8;
+        const direct_state = accelerated and
+            (Hash == AcceleratedSha384 or Hash == AcceleratedSha512);
+        const State = if (direct_state) [8]u64 else Hash;
 
-        inner: Hash,
-        outer: Hash,
+        inner: State,
+        outer: State,
 
         pub fn init(key: *const Digest) Self {
             var result: Self = undefined;
@@ -184,11 +187,19 @@ pub fn PreparedHmac(comptime Hash: type) type {
             defer std.crypto.secureZero(u8, &pad);
             for (key, 0..) |byte, index| pad[index] ^= byte;
 
-            self.inner = Hash.init(.{});
-            self.inner.update(&pad);
-            for (&pad) |*byte| byte.* ^= 0x36 ^ 0x5c;
-            self.outer = Hash.init(.{});
-            self.outer.update(&pad);
+            if (comptime direct_state) {
+                self.inner = Hash.iv;
+                Hash.backend.compress(&self.inner, &pad, 1);
+                for (&pad) |*byte| byte.* ^= 0x36 ^ 0x5c;
+                self.outer = Hash.iv;
+                Hash.backend.compress(&self.outer, &pad, 1);
+            } else {
+                self.inner = Hash.init(.{});
+                self.inner.update(&pad);
+                for (&pad) |*byte| byte.* ^= 0x36 ^ 0x5c;
+                self.outer = Hash.init(.{});
+                self.outer.update(&pad);
+            }
         }
 
         pub fn create(
@@ -196,24 +207,65 @@ pub fn PreparedHmac(comptime Hash: type) type {
             output: *Digest,
             message: []const u8,
         ) void {
+            if (comptime direct_state) {
+                if (message.len <= Hash.block_length - 17) {
+                    self.createShort(output, message);
+                    return;
+                }
+                var state = self.inner;
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&state));
+                var block = [_]u8{0} ** Hash.block_length;
+                defer std.crypto.secureZero(u8, &block);
+
+                const total_bits = (Hash.block_length +
+                    @as(u128, @intCast(message.len))) * 8;
+                const full_blocks = message.len / Hash.block_length;
+                const remainder = message[full_blocks * Hash.block_length ..];
+                if (full_blocks != 0 and remainder.len == 0) {
+                    block[0] = 0x80;
+                    std.mem.writeInt(u128, block[112..128], total_bits, .big);
+                    const blocks: *const [Hash.block_length]u8 = @ptrCast(message.ptr);
+                    Hash.backend.blocksAndFinal(&state, blocks, full_blocks, &block);
+                } else {
+                    if (full_blocks != 0) {
+                        const blocks: *const [Hash.block_length]u8 = @ptrCast(message.ptr);
+                        Hash.backend.compress(&state, blocks, full_blocks);
+                    }
+                    @memcpy(block[0..remainder.len], remainder);
+                    block[remainder.len] = 0x80;
+                    if (remainder.len > Hash.block_length - 17) {
+                        Hash.backend.compress(&state, &block, 1);
+                        @memset(&block, 0);
+                    }
+                    std.mem.writeInt(u128, block[112..128], total_bits, .big);
+                    Hash.backend.compress(&state, &block, 1);
+                }
+
+                @memset(&block, 0);
+                for (state[0 .. Hash.digest_length / 8], 0..) |word, index| {
+                    std.mem.writeInt(u64, block[index * 8 ..][0..8], word, .big);
+                }
+                block[Hash.digest_length] = 0x80;
+                std.mem.writeInt(
+                    u128,
+                    block[112..128],
+                    (Hash.block_length + Hash.digest_length) * 8,
+                    .big,
+                );
+                state = self.outer;
+                Hash.backend.compress(&state, &block, 1);
+                for (state[0 .. Hash.digest_length / 8], 0..) |word, index| {
+                    std.mem.writeInt(u64, output[index * 8 ..][0..8], word, .big);
+                }
+                return;
+            }
+
             var inner = self.inner;
             defer std.crypto.secureZero(Hash, (&inner)[0..1]);
             var inner_digest: Digest = undefined;
             defer std.crypto.secureZero(u8, &inner_digest);
-            if (comptime accelerated) {
-                if (message.len != 0 and
-                    message.len % Hash.block_length == 0 and
-                    inner.buf_len == 0)
-                {
-                    inner.finalExactInput(message, &inner_digest);
-                } else {
-                    inner.update(message);
-                    inner.final(&inner_digest);
-                }
-            } else {
-                inner.update(message);
-                inner.final(&inner_digest);
-            }
+            inner.update(message);
+            inner.final(&inner_digest);
 
             var outer = self.outer;
             defer std.crypto.secureZero(Hash, (&outer)[0..1]);
@@ -237,6 +289,31 @@ pub fn PreparedHmac(comptime Hash: type) type {
                 (Hash.block_length + @as(u128, @intCast(message.len))) * 8,
                 .big,
             );
+
+            if (comptime direct_state) {
+                var state = self.inner;
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&state));
+                Hash.backend.compress(&state, &block, 1);
+
+                @memset(&block, 0);
+                for (state[0 .. Hash.digest_length / 8], 0..) |word, index| {
+                    std.mem.writeInt(u64, block[index * 8 ..][0..8], word, .big);
+                }
+                block[Hash.digest_length] = 0x80;
+                std.mem.writeInt(
+                    u128,
+                    block[112..128],
+                    (Hash.block_length + Hash.digest_length) * 8,
+                    .big,
+                );
+
+                state = self.outer;
+                Hash.backend.compress(&state, &block, 1);
+                for (state[0 .. Hash.digest_length / 8], 0..) |word, index| {
+                    std.mem.writeInt(u64, output[index * 8 ..][0..8], word, .big);
+                }
+                return;
+            }
 
             var inner = self.inner;
             defer std.crypto.secureZero(Hash, (&inner)[0..1]);
@@ -322,6 +399,7 @@ fn AcceleratedSha2(
         buf_len: u8 = 0,
         total_len: u128 = 0,
 
+        const backend = Backend;
         const iv = initial_state;
 
         pub fn init(options: Options) Self {

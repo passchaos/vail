@@ -10,6 +10,7 @@ const x86_enabled = builtin.cpu.arch == .x86_64 and
     std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
 
 pub const enabled = x86_enabled or arm64.enabled;
+pub const two_way_enabled = arm64.enabled;
 
 pub const shake128_rate = 168;
 pub const matrix_input_length = 34;
@@ -124,6 +125,27 @@ fn shake128Fixed(
 /// Four independent one-block SHAKE256 calls for ML-KEM eta=2 noise.
 pub fn shake256Noise(seed: *const [32]u8, nonce: u8) [4][noise_output_length]u8 {
     return shake256NoiseFixed(noise_output_length, seed, nonce);
+}
+
+/// Two independent one-block SHAKE256 calls for ML-KEM eta=2 noise on ARM64
+/// where the SHA3 backend executes two lanes per permutation.
+pub fn shake256Noise2(seed: *const [32]u8, nonce: u8) [2][noise_output_length]u8 {
+    if (comptime !two_way_enabled) @compileError("two-way fast SHAKE256 is unavailable");
+    var states: [2][25]u64 align(16) = [_][25]u64{[_]u64{0} ** 25} ** 2;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&states));
+    for (&states, 0..) |*state, lane| {
+        inline for (0..4) |word| {
+            state[word] = std.mem.readInt(u64, seed[word * 8 ..][0..8], .little);
+        }
+        state[4] = nonce + @as(u8, @intCast(lane)) | (@as(u64, 0x1f) << 8);
+        state[16] = @as(u64, 0x80) << 56;
+    }
+    arm64.permute2(&states, &round_constants);
+    var output: [2][noise_output_length]u8 = undefined;
+    for (&output, &states) |*bytes, *state| {
+        @memcpy(bytes, std.mem.asBytes(state)[0..noise_output_length]);
+    }
+    return output;
 }
 
 /// Four independent two-block SHAKE256 calls for ML-KEM eta=3 noise.
