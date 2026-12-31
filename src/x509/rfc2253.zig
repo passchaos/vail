@@ -1,6 +1,7 @@
 //! OpenSSL-compatible RFC 2253 formatting for DER X.509 Names.
 
 const std = @import("std");
+const crypto_der = @import("../crypto/der.zig");
 
 pub const Error = std.mem.Allocator.Error || error{
     InvalidSubject,
@@ -277,55 +278,8 @@ fn appendHexByte(
     try result.append(allocator, digits[byte & 0x0f]);
 }
 
-const Element = struct {
-    tag: u8,
-    encoded: []const u8,
-    value: []const u8,
-};
-
-const Reader = struct {
-    bytes: []const u8,
-    offset: usize = 0,
-
-    fn next(self: *Reader) Error!?Element {
-        if (self.offset == self.bytes.len) return null;
-        if (self.offset + 2 > self.bytes.len) return error.InvalidSubject;
-        const start = self.offset;
-        const tag = self.bytes[self.offset];
-        self.offset += 1;
-        if ((tag & 0x1f) == 0x1f) return error.InvalidSubject;
-        const first = self.bytes[self.offset];
-        self.offset += 1;
-        var length: usize = 0;
-        if (first < 0x80) {
-            length = first;
-        } else {
-            const count: usize = first & 0x7f;
-            if (count == 0 or count > @sizeOf(usize) or
-                count > self.bytes.len - self.offset or
-                self.bytes[self.offset] == 0)
-            {
-                return error.InvalidSubject;
-            }
-            for (self.bytes[self.offset .. self.offset + count]) |byte| {
-                length = std.math.mul(usize, length, 256) catch
-                    return error.InvalidSubject;
-                length = std.math.add(usize, length, byte) catch
-                    return error.InvalidSubject;
-            }
-            self.offset += count;
-            if (length < 0x80) return error.InvalidSubject;
-        }
-        if (length > self.bytes.len - self.offset) return error.InvalidSubject;
-        const value = self.bytes[self.offset .. self.offset + length];
-        self.offset += length;
-        return .{
-            .tag = tag,
-            .encoded = self.bytes[start..self.offset],
-            .value = value,
-        };
-    }
-};
+const Element = crypto_der.Tlv;
+const Reader = crypto_der.Reader(error.InvalidSubject);
 
 test "RFC2253 reverses RDN and multi-valued attribute order" {
     const structured = [_]u8{

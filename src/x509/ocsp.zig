@@ -7,6 +7,7 @@
 //! extensions fail closed, and RFC 8954 response nonces can be matched exactly.
 
 const std = @import("std");
+const crypto_der = @import("../crypto/der.zig");
 const certificate_compat = @import("certificate.zig");
 const distinguished_name = @import("distinguished_name.zig");
 const x509_signature = @import("signature.zig");
@@ -161,12 +162,12 @@ pub const AccessUrls = struct {
     pub fn next(self: *AccessUrls) Error!?[]const u8 {
         var descriptions = Reader{
             .bytes = self.encoded,
-            .offset = self.offset,
+            .pos = self.offset,
         };
         while (descriptions.next() catch
             return error.InvalidAuthorityInfoAccess) |description|
         {
-            self.offset = descriptions.offset;
+            self.offset = descriptions.pos;
             self.count += 1;
             if (self.count > max_access_descriptions) {
                 return error.TooManyAccessDescriptions;
@@ -1705,69 +1706,8 @@ fn parseGeneralizedTime(bytes: []const u8, element: Element) !u64 {
     });
 }
 
-const Element = struct {
-    tag: u8,
-    start: usize,
-    value_start: usize,
-    end: usize,
-    value: []const u8,
-};
-
-const Reader = struct {
-    bytes: []const u8,
-    offset: usize = 0,
-
-    fn require(self: *Reader, tag: u8) !Element {
-        const element = (try self.next()) orelse return error.InvalidDer;
-        if (element.tag != tag) return error.InvalidDer;
-        return element;
-    }
-
-    fn next(self: *Reader) !?Element {
-        if (self.offset == self.bytes.len) return null;
-        if (self.offset + 2 > self.bytes.len) return error.InvalidDer;
-        const start = self.offset;
-        const tag = self.bytes[self.offset];
-        self.offset += 1;
-        if ((tag & 0x1f) == 0x1f) return error.InvalidDer;
-        const first = self.bytes[self.offset];
-        self.offset += 1;
-        var length: usize = 0;
-        if (first < 0x80) {
-            length = first;
-        } else {
-            const count: usize = first & 0x7f;
-            if (count == 0 or count > @sizeOf(usize) or
-                count > self.bytes.len - self.offset or
-                self.bytes[self.offset] == 0)
-            {
-                return error.InvalidDer;
-            }
-            for (self.bytes[self.offset .. self.offset + count]) |byte| {
-                length = std.math.mul(usize, length, 256) catch
-                    return error.InvalidDer;
-                length = std.math.add(usize, length, byte) catch
-                    return error.InvalidDer;
-            }
-            self.offset += count;
-            if (length < 0x80) return error.InvalidDer;
-        }
-        if (length > self.bytes.len - self.offset) return error.InvalidDer;
-        const value_start = self.offset;
-        self.offset += length;
-        return .{
-            .tag = tag,
-            .start = start,
-            .value_start = value_start,
-            .end = self.offset,
-            .value = self.bytes[value_start..self.offset],
-        };
-    }
-
-    fn done(self: Reader) bool {
-        return self.offset == self.bytes.len;
-    }
-};
+const Element = crypto_der.Tlv;
+const Reader = crypto_der.Reader(error.InvalidDer);
 
 fn derHeaderLen(value_len: usize) Error!usize {
     return if (value_len < 0x80)

@@ -108,7 +108,8 @@ zig build test
 | Target | Accelerated paths | Fallback |
 | --- | --- | --- |
 | Linux x86_64 | AVX2/BMI2/ADX kernels, AES-NI/VAES/VPCLMULQDQ, SHA-NI where available | Pure-Zig portable formulas |
-| Linux AArch64 | AES/PMULL, s2n-bignum P-256/X25519 schedules | Pure-Zig portable formulas |
+| Linux AArch64 / macOS ARM64 | Stitched AES/PMULL AES-GCM + ChaCha20-Poly1305, ARMv8.2 SHA-512, s2n-bignum P-256/P-384/X25519/Ed25519/Keccak, AWS-LC `armv8-mont` RSA, mlkem-native ML-KEM, mldsa-native ML-DSA | Pure-Zig portable formulas |
+| Windows / other targets | Portable pure-Zig implementations | — |
 | Debug / ReleaseSmall | Portable implementations retained as independent oracles | — |
 
 Acceleration is selected at compile time from the target CPU features. Secret

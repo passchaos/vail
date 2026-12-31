@@ -9,7 +9,8 @@ SPDX header; this page summarizes the major components.
 | s2n-bignum | Apache-2.0 OR ISC OR MIT-0 | P-256/P-384/P-521, X25519, Ed25519, Keccak, and ML-DSA assembly schedules under `src/crypto/ec/`, `src/crypto/sign/`, `src/crypto/hash/`, and `src/crypto/pq/`; per-file headers record the pinned revision |
 | mlkem-native / s2n-bignum | Apache-2.0 OR ISC OR MIT | ML-KEM AVX2 and AArch64 kernels under `src/crypto/pq/mlkem/`, including the AArch64 twiddle and rejection-sampling tables |
 | mldsa-native / s2n-bignum | Apache-2.0 OR ISC OR MIT | ML-DSA AArch64 kernels under `src/crypto/pq/mldsa/`, including the extracted twiddle, z-unpack, and rejection-sampling tables |
-| OpenSSL SHA-2 assembly | Apache-2.0 | `src/crypto/hash/sha512/avx.S` (x86_64, derived from `sha512-x86_64.pl`) and `src/crypto/hash/sha512/arm64.S` (AArch64, derived from `sha512-armv8.pl`); the ARM64 hardware path is runtime-gated on `HWCAP_SHA512` with a portable fallback |
+| OpenSSL SHA-2 assembly | Apache-2.0 | `src/crypto/hash/sha512/avx.S` (x86_64, derived from `sha512-x86_64.pl`) and `src/crypto/hash/sha512/arm64.S` (AArch64, derived from `sha512-armv8.pl`); the ARM64 hardware path uses compile-time `.sha3` or cached `HWCAP_SHA512` detection with a portable fallback |
+| AWS-LC / OpenSSL ARM64 symmetric & RSA assembly | Apache-2.0 OR ISC | Stitched AES-GCM 4x/8x, GHASH v8, ChaCha20-Poly1305 (`src/crypto/aead/*_arm64.S`), P-256 scalar Montgomery (`src/crypto/ec/p256_scalar_mont_arm64.S`), and `armv8-mont` (`src/crypto/sign/armv8_mont_arm64.S`) |
 | BoringSSL / AWS-LC BEEU | ISC | P-256 public scalar inverse under `src/crypto/ec/`, pinned at BoringSSL `7eab8046` |
 | Unicode 3.2 data | Unicode Data Files and Software License | `src/x509/stringprep_data.zig`, generated from Unicode 3.2 and RFC 3454 tables |
 | Zig standard library | MIT | SHA-256 and other primitives used directly where no in-tree accelerated path exists |
@@ -17,11 +18,14 @@ SPDX header; this page summarizes the major components.
 
 ## Local modifications
 
-- Assembly is preprocessed for the ELF x86_64 or AArch64 SysV ABI.
+- Checked-in assembly targets ELF x86_64 or AArch64 SysV ABI; macOS ARM64
+  builds translate the AArch64 `.S` files to Mach-O at build time via
+  `build_support/macho_asm.zig` without modifying the checked-in snapshots.
 - Wrappers add Vail's calling convention, secret stack/register clearing, and
   constant-time boundary checks.
-- Generated tables are checked in and must be regenerated with the scripts in
-  `tools/`.
+- Generated curve tables are stored as compact little-endian `.bin` blobs
+  loaded via `@embedFile` and verified against `tools/generated_manifest.txt`;
+  regenerate them with the scripts in `tools/`.
 
 ## Stringprep data provenance
 

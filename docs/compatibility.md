@@ -75,28 +75,28 @@ This is a concise summary. The exhaustive feature inventory is in
 
 | Platform | Status |
 | --- | --- |
-| Linux x86_64 | Primary optimized target |
-| Linux AArch64 | Optimized AES/PMULL, s2n-bignum P-256/P-384/X25519/Ed25519, mlkem-native ML-KEM kernels, mldsa-native ML-DSA kernels, and runtime-gated SHA-512 paths (portable fallback without `HWCAP_SHA512`) |
-| Other Zig targets | Portable implementations; acceleration is currently Linux-targeted |
-| Windows/macOS | Portable paths; target-specific accelerated kernels are not currently provided |
+| Linux x86_64 | Primary optimized target (AVX2/BMI2/ADX, AES-NI/VAES/VPCLMULQDQ, SHA-NI) |
+| Linux AArch64 | Full unified ARM64 assembly suite (AES/PMULL stitched 4x/8x AES-GCM, ChaCha20-Poly1305, s2n-bignum P-256/P-384/X25519/Ed25519/Keccak, AWS-LC `armv8-mont` RSA, mlkem-native ML-KEM, mldsa-native ML-DSA, and compile-time/cached `HWCAP_SHA512` SHA-512) |
+| macOS ARM64 | Full unified ARM64 assembly suite (same checked-in `.S` kernels translated to Mach-O at build time via `build_support/macho_asm.zig`) plus Security.framework certificate verification |
+| Windows / other Zig targets | Portable pure-Zig implementations (plus CryptoAPI certificate verification on Windows) |
 
 ### Kernel coverage
 
-| Primitive | Linux x86_64 | Linux AArch64 |
+| Primitive | Linux x86_64 | Linux AArch64 / macOS ARM64 |
 | --- | --- | --- |
-| AES-GCM | AES-NI/VAES/VPCLMULQDQ | AES/PMULL |
-| ChaCha20-Poly1305 | AVX2 | NEON |
+| AES-GCM | AES-NI/VAES/VPCLMULQDQ | AES/PMULL stitched 4x/8x + GHASH v8 |
+| ChaCha20-Poly1305 | AVX2 | Stitched ARM64/NEON |
 | SHA-256 | SHA-NI/AVX2 | ARM SHA2 via Zig std |
-| SHA-384/SHA-512 | AVX | ARMv8.2 SHA-512, runtime-gated on `HWCAP_SHA512` |
+| SHA-384/SHA-512 | AVX | ARMv8.2 SHA-512 (compile-time `.sha3` or cached `HWCAP_SHA512`, portable fallback) |
 | X25519 | ADX/AVX2 | s2n-bignum |
-| P-256 | ADX/AVX2 | s2n-bignum |
+| P-256 | ADX/AVX2 | s2n-bignum + AWS-LC scalar Montgomery |
 | P-384 | ADX | s2n-bignum |
 | P-521 | ADX | Portable |
-| Ed25519 | ADX | s2n-bignum (fixed base, verify) |
-| RSA | ADX Montgomery | Portable |
-| Keccak/SHA-3 | AVX2 | s2n-bignum (single- and four-way) |
-| ML-KEM | AVX2 | mlkem-native (NTT, INTT, basemul, reduce, toMont, toBytes, rejection sampling) |
-| ML-DSA | AVX2 | mldsa-native (NTT, INTT, pointwise, decompose, use-hint, unpack, rejection sampling) |
+| Ed25519 | ADX | s2n-bignum (fixed base, double scalar, verify, n25519) |
+| RSA | ADX Montgomery (RSA-2048) + fixed-width Montgomery (RSA-3072/4096) | AWS-LC `armv8-mont` (RSA-2048/3072/4096) |
+| Keccak/SHA-3 | AVX2 | s2n-bignum (1-way, 2-way, and 4-way) |
+| ML-KEM | AVX2 | mlkem-native (NTT, INTT, basemul, reduce, toMont, toBytes, rejection sampling, batched SHAKE noise + NEON CBD) |
+| ML-DSA | AVX2 | mldsa-native (NTT, INTT, pointwise, decompose_32/88, use-hint, unpack, chknorm, rejection sampling) |
 
 ## Not claimed
 

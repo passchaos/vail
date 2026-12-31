@@ -1996,3 +1996,62 @@ Notes:
   one-shot verification uses `edwards25519_scalarmuldouble_alt`. The prepared
   path uses a table. Scalar reduction and multiply-add use the s2n-bignum
   n25519 kernels.
+
+## Cross-platform optimization roadmap (2026-12-31)
+
+Measured across three hosts with Zig `0.16.0` (`-Doptimize=ReleaseFast -Dcpu=native`):
+
+- **macOS ARM64**: MacBook Pro (Apple M5 Pro, macOS 26.6.2)
+- **Linux x86_64**: Intel Core i9-13900K (built with `-j2`)
+- **Linux AArch64**: NVIDIA Jetson AGX Thor (ARMv9)
+
+### Stage 1C — Binary `@embedFile` curve tables (`8d4c918`)
+
+Replaced comptime P-521 table synthesis and seven large generated Zig array
+literals (~70.6k LOC) with compact little-endian `.bin` blobs loaded via
+`@embedFile`:
+
+| Host / command | Before | After (`8d4c918`) | Result |
+| --- | ---: | ---: | --- |
+| macOS M5 Pro `test_layer_crypto` Sema | 74.85 s / 5.52 GiB | 3.82 s / 0.40 GiB | 19.6x faster, 13.8x less RAM |
+| Linux x86_64 `test-crypto` (`-j2`) | 4m14.94s / 5.35 GB | 2m06.25s / 2.07 GiB | 2.02x faster, 2.58x less RAM |
+| Linux x86_64 `zig build check` | Compiler SIGSEGV | 1m54.10s / 682 MiB | Passes |
+| Jetson Thor `test-crypto` | 381 s | 176.36 s | 2.16x faster |
+| Jetson Thor `test-layers` | 1,311 s | 406.44 s | 3.23x faster |
+
+### Stage 2A — Protocol hot-path optimizations (`260e1c4`)
+
+Zero-copy TLS 1.3 `record.sealPadded` (`aes_gcm.encryptWithTrailer`),
+`PreparedAead` ChaCha20-Poly1305 cache, QUIC `PreparedKeys.hp` (`PreparedHp`)
+header-protection key-schedule cache, and `versioned_client_connection` tagged
+union `Engine`:
+
+| Benchmark | macOS M5 Pro | Linux x86_64 | Jetson Thor AArch64 |
+| --- | ---: | ---: | ---: |
+| TLS 1.3 1200B `aes_128_gcm` seal | 186–212 → 143 ns (-23%..-32%) | 428–448 → 190 ns (2.25x) | 1,038–1,124 → 511 ns (2.0x–2.2x) |
+| TLS 1.3 1200B `aes_128_gcm` open+seal | 335–349 → 278–280 ns (-18%..-20%) | 604 → 335 ns (1.80x) | 1,469–1,489 → 950 ns (-36%) |
+| TLS 1.3 1200B `aes_256_gcm` seal | 201–204 → 165–166 ns (-18%) | 430–444 → 180–191 ns (2.39x) | 1,063–1,217 → 535–690 ns (-43%..-50%) |
+| TLS 1.3 1200B `chacha20_poly1305` seal | ~unchanged | 797 → 605 ns (-24%) | 1,913–1,920 → 1,664–1,720 ns (-10%..-13%) |
+| QUIC HP mask (AES-128 / AES-256) | 13 → 4 ns (3.25x) | 28→11 / 36→13 ns (2.55x–2.77x) | 55 → 40 ns (1.38x) |
+| QUIC HP mask (SM4) | 241 → 124 ns (1.94x) | 215 → 120 ns (1.79x) | 362 → 236 ns (1.53x) |
+| Versioned TLS 1.3 handshake | 334–344 → 320–328 µs (-4.5%) | — | 836.8 → 819.8 µs (-2.0%) |
+
+### Stage 2B — Crypto kernel completions (`2ed13ad`)
+
+Compile-time `.sha3` / cached `getauxval(AT_HWCAP)` ARM64 SHA-512 detection,
+compact `[8]u64`/`[8]u32` chaining-state `PreparedHmac` for SHA-512 & SHA-256,
+ARM64 2-way `shake256Noise2` + NEON `cbdEta2` batched ML-KEM noise sampling,
+ML-DSA `decompose_32_arm64.S`, and fixed-width `MontgomeryFixed` RSA-3072/4096
+CRT/verify acceleration:
+
+| Benchmark | macOS M5 Pro | Linux x86_64 | Jetson Thor AArch64 |
+| --- | ---: | ---: | ---: |
+| `hmac-sha256-prepared-32` | — | 84 → 80–82 ns | — |
+| `hkdf-sha256-three-labels` | — | 352 → 316 ns (-10.2%) | — |
+| `hmac-sha384-prepared-64` | 156 → 122–123 ns (-21%..-22%) | — | 298 → 283 ns (-5.0%) |
+| `hmac-sha512-prepared-64` | 155 → 118–125 ns (-19%..-24%) | 319 → 276–291 ns (-8.8%..-13.5%) | 294 → 282 ns (-4.1%) |
+| `hkdf-sha384-three-labels` | — | 1,377 → 1,163 ns (-15.5%) | 1,277 → 1,163 ns (-8.9%) |
+| `mlkem768` keygen / encaps / decaps | 8,344→7,496 / 3,139→2,637 / 5,387→4,884 ns (-10%/-16%/-9%) | — | 15,945→14,754 / 8,618→7,578 / 14,084→13,036 ns (-7.5%/-12.1%/-7.4%) |
+| `mlkem1024` keygen / encaps / decaps | — | — | 24,048→23,100 / 13,368→12,019 / 20,277→19,749 ns (-3.9%/-10.1%/-2.6%) |
+| `mldsa65-random-sign-prepared` | 55,442 → 50,396 ns (-9.1%) | — | 156,258 → 152,035 ns (-2.7%) |
+| `rsa-2048-pss-sha256` | 275.1 → 268.7 µs | 378.6 → 341.4 µs | ~638–699 µs (shared-host jitter) |

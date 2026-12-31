@@ -9,6 +9,7 @@
 //! algorithms fail explicitly.
 
 const std = @import("std");
+const crypto_der = @import("../crypto/der.zig");
 const certificate_compat = @import("certificate.zig");
 const distinguished_name = @import("distinguished_name.zig");
 const x509_signature = @import("signature.zig");
@@ -86,10 +87,10 @@ pub const DistributionPointUrls = struct {
         while (true) {
             var names = Reader{
                 .bytes = self.encoded_names,
-                .offset = self.name_offset,
+                .pos = self.name_offset,
             };
             name_loop: while (names.next() catch return error.InvalidCrl) |name| {
-                self.name_offset = names.offset;
+                self.name_offset = names.pos;
                 self.name_count += 1;
                 if (self.name_count > max_names_per_distribution_point) {
                     return error.TooManyDistributionPointNames;
@@ -110,11 +111,11 @@ pub const DistributionPointUrls = struct {
 
             var points = Reader{
                 .bytes = self.encoded_points,
-                .offset = self.point_offset,
+                .pos = self.point_offset,
             };
             const encoded_point = (points.next() catch
                 return error.InvalidCrl) orelse return null;
-            self.point_offset = points.offset;
+            self.point_offset = points.pos;
             self.point_count += 1;
             if (self.point_count > max_distribution_points) {
                 return error.TooManyDistributionPoints;
@@ -2275,70 +2276,8 @@ fn parseTime(bytes: []const u8, time: Element) !u64 {
     });
 }
 
-const Element = struct {
-    tag: u8,
-    start: usize,
-    value_start: usize,
-    end: usize,
-    value: []const u8,
-};
-
-const Reader = struct {
-    bytes: []const u8,
-    offset: usize = 0,
-
-    fn require(self: *Reader, tag: u8) !Element {
-        const value = (try self.next()) orelse return error.InvalidDer;
-        if (value.tag != tag) return error.InvalidDer;
-        return value;
-    }
-
-    fn next(self: *Reader) !?Element {
-        if (self.offset == self.bytes.len) return null;
-        if (self.offset + 2 > self.bytes.len) return error.InvalidDer;
-        const start = self.offset;
-        const tag = self.bytes[self.offset];
-        self.offset += 1;
-        if ((tag & 0x1f) == 0x1f) return error.InvalidDer;
-        const first = self.bytes[self.offset];
-        self.offset += 1;
-        var length: usize = 0;
-        if (first < 0x80) {
-            length = first;
-        } else {
-            const count: usize = first & 0x7f;
-            if (count == 0 or count > @sizeOf(usize) or
-                count > self.bytes.len - self.offset or
-                self.bytes[self.offset] == 0)
-            {
-                return error.InvalidDer;
-            }
-            for (self.bytes[self.offset .. self.offset + count]) |byte| {
-                length = std.math.mul(usize, length, 256) catch
-                    return error.InvalidDer;
-                length = std.math.add(usize, length, byte) catch
-                    return error.InvalidDer;
-            }
-            self.offset += count;
-            if (length < 0x80) return error.InvalidDer;
-        }
-        if (length > self.bytes.len - self.offset) return error.InvalidDer;
-        const value_start = self.offset;
-        const value = self.bytes[value_start .. value_start + length];
-        self.offset += length;
-        return .{
-            .tag = tag,
-            .start = start,
-            .value_start = value_start,
-            .end = self.offset,
-            .value = value,
-        };
-    }
-
-    fn done(self: Reader) bool {
-        return self.offset == self.bytes.len;
-    }
-};
+const Element = crypto_der.Tlv;
+const Reader = crypto_der.Reader(error.InvalidDer);
 
 const ca_base64 =
     "MIIBhDCCASmgAwIBAgICEAAwCgYIKoZIzj0EAwIwGDEWMBQGA1UEAwwNQ1JMIFRl" ++

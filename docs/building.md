@@ -88,11 +88,12 @@ interoperability job.
 
 ## Fuzzing
 
-`zig build fuzz` runs a deterministic mutation fuzzer over X.509, TLS
-handshake, ECH, QUIC transport-parameter, record framing, and record
-authentication parsers. It starts from valid fixtures and applies random
-mutations; parser errors are expected, while panics, out-of-bounds access, or
-unbounded work are failures.
+`zig build fuzz` runs a deterministic mutation fuzzer over X.509 certificates,
+DER/BER CMS certificate sets, CRLs, OCSP responses, cryptographic DER decoders
+(RSA, P-521, SM2), TLS 1.3 and TLS 1.2 handshake/ticket/alert parsers, ECH,
+QUIC transport parameters, stream deframers, and AEAD record authentication.
+It starts from valid fixtures and applies random mutations; parser errors are
+expected, while panics, out-of-bounds access, or unbounded work are failures.
 
 ```sh
 zig build fuzz

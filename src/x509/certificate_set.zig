@@ -6,6 +6,7 @@
 //! wrappers. Both yield borrowed, deduplicated X.509 certificate slices.
 
 const std = @import("std");
+const crypto_der = @import("../crypto/der.zig");
 const certificate_compat = @import("certificate.zig");
 
 const oid_signed_data = [_]u8{
@@ -41,9 +42,9 @@ pub const Certificates = struct {
             return self.encoded;
         }
         certificate_loop: while (self.offset < self.encoded.len) {
-            var reader = Reader{ .bytes = self.encoded, .offset = self.offset };
+            var reader = Reader{ .bytes = self.encoded, .pos = self.offset };
             const certificate = (try reader.next()) orelse unreachable;
-            self.offset = reader.offset;
+            self.offset = reader.pos;
             if (certificate.tag != 0x30) {
                 return error.InvalidCertificateResponse;
             }
@@ -239,7 +240,7 @@ const Element = struct {
     value: []const u8,
 };
 
-fn singleInner(encoded: []const u8, tag: u8) Error!Element {
+fn singleInner(encoded: []const u8, tag: u8) Error!crypto_der.Tlv {
     var reader = Reader{ .bytes = encoded };
     const element = try reader.require(tag);
     if (try reader.next() != null) return error.InvalidCertificateResponse;
@@ -359,56 +360,7 @@ fn parseBerElement(
     };
 }
 
-const Reader = struct {
-    bytes: []const u8,
-    offset: usize = 0,
-
-    fn next(self: *Reader) Error!?Element {
-        if (self.offset == self.bytes.len) return null;
-        if (self.offset + 2 > self.bytes.len) {
-            return error.InvalidCertificateResponse;
-        }
-        const start = self.offset;
-        const tag = self.bytes[self.offset];
-        self.offset += 1;
-        if (tag & 0x1f == 0x1f) return error.InvalidCertificateResponse;
-        const first = self.bytes[self.offset];
-        self.offset += 1;
-        var len: usize = 0;
-        if (first < 0x80) {
-            len = first;
-        } else {
-            const count: usize = first & 0x7f;
-            if (count == 0 or count > @sizeOf(usize) or
-                count > self.bytes.len - self.offset or
-                self.bytes[self.offset] == 0)
-            {
-                return error.InvalidCertificateResponse;
-            }
-            for (self.bytes[self.offset .. self.offset + count]) |byte| {
-                len = std.math.mul(usize, len, 256) catch
-                    return error.InvalidCertificateResponse;
-                len = std.math.add(usize, len, byte) catch
-                    return error.InvalidCertificateResponse;
-            }
-            self.offset += count;
-            if (len < 128) return error.InvalidCertificateResponse;
-        }
-        const end = std.math.add(usize, self.offset, len) catch
-            return error.InvalidCertificateResponse;
-        if (end > self.bytes.len) return error.InvalidCertificateResponse;
-        const value = self.bytes[self.offset..end];
-        self.offset = end;
-        return .{ .tag = tag, .start = start, .end = end, .value = value };
-    }
-
-    fn require(self: *Reader, tag: u8) Error!Element {
-        const value = (try self.next()) orelse
-            return error.InvalidCertificateResponse;
-        if (value.tag != tag) return error.InvalidCertificateResponse;
-        return value;
-    }
-};
+const Reader = crypto_der.Reader(error.InvalidCertificateResponse);
 
 test "single DER certificate response is yielded once" {
     const certificate = @embedFile("testdata/ca.der");

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const crypto_der = @import("../der.zig");
 const FastSha512 = @import("../hash/sha512.zig").Sha512;
 const field_inv_x86 = @import("p521_field_inv_x86.zig");
 const field_mul_x86 = @import("p521_field_mul_x86.zig");
@@ -920,11 +921,11 @@ pub const Signature = struct {
     }
 
     pub fn fromDer(encoded: []const u8) Error!Signature {
-        var outer = DerReader{ .bytes = encoded };
+        var outer = DerReader.init(encoded);
         const sequence = outer.require(0x30) catch
             return error.InvalidSignature;
         if (!outer.done()) return error.InvalidSignature;
-        var fields = DerReader{ .bytes = sequence };
+        var fields = DerReader.init(sequence);
         const r = try parseScalarInteger(&fields);
         const s = try parseScalarInteger(&fields);
         if (!fields.done()) return error.InvalidSignature;
@@ -2413,46 +2414,22 @@ comptime {
 }
 
 const DerReader = struct {
-    bytes: []const u8,
-    offset: usize = 0,
+    inner: crypto_der.Reader(error.InvalidDer),
+
+    fn init(bytes: []const u8) DerReader {
+        return .{ .inner = .{ .bytes = bytes } };
+    }
 
     fn done(self: DerReader) bool {
-        return self.offset == self.bytes.len;
+        return self.inner.done();
+    }
+
+    fn peekTag(self: DerReader) ?u8 {
+        return self.inner.peekTag();
     }
 
     fn require(self: *DerReader, tag: u8) ![]const u8 {
-        if (self.offset + 2 > self.bytes.len or self.bytes[self.offset] != tag) {
-            return error.InvalidDer;
-        }
-        self.offset += 1;
-        const first = self.bytes[self.offset];
-        self.offset += 1;
-        var length: usize = 0;
-        if (first < 0x80) {
-            length = first;
-        } else {
-            const count: usize = first & 0x7f;
-            if (count == 0 or count > @sizeOf(usize) or
-                count > self.bytes.len - self.offset or
-                self.bytes[self.offset] == 0)
-            {
-                return error.InvalidDer;
-            }
-            for (self.bytes[self.offset .. self.offset + count]) |byte| {
-                length = std.math.mul(usize, length, 256) catch
-                    return error.InvalidDer;
-                length = std.math.add(usize, length, byte) catch
-                    return error.InvalidDer;
-            }
-            self.offset += count;
-            if (length < 128) return error.InvalidDer;
-        }
-        const end = std.math.add(usize, self.offset, length) catch
-            return error.InvalidDer;
-        if (end > self.bytes.len) return error.InvalidDer;
-        const value = self.bytes[self.offset..end];
-        self.offset = end;
-        return value;
+        return self.inner.requireValue(tag);
     }
 };
 
@@ -2462,15 +2439,15 @@ const ParsedPrivateKey = struct {
 };
 
 fn parsePrivateKeyDer(encoded: []const u8) SigningError!ParsedPrivateKey {
-    var outer = DerReader{ .bytes = encoded };
+    var outer = DerReader.init(encoded);
     const sequence = outer.require(0x30) catch
         return error.InvalidSecretKey;
     if (!outer.done()) return error.InvalidSecretKey;
-    var fields = DerReader{ .bytes = sequence };
+    var fields = DerReader.init(sequence);
     const version = fields.require(0x02) catch
         return error.InvalidSecretKey;
     if (fields.done()) return error.InvalidSecretKey;
-    return switch (fields.bytes[fields.offset]) {
+    return switch (fields.peekTag().?) {
         0x04 => blk: {
             if (!std.mem.eql(u8, version, "\x01")) {
                 return error.InvalidSecretKey;
@@ -2483,7 +2460,7 @@ fn parsePrivateKeyDer(encoded: []const u8) SigningError!ParsedPrivateKey {
             }
             const algorithm = fields.require(0x30) catch
                 return error.InvalidSecretKey;
-            var algorithm_fields = DerReader{ .bytes = algorithm };
+            var algorithm_fields = DerReader.init(algorithm);
             const algorithm_oid = algorithm_fields.require(0x06) catch
                 return error.InvalidSecretKey;
             const curve_oid = algorithm_fields.require(0x06) catch
@@ -2497,11 +2474,11 @@ fn parsePrivateKeyDer(encoded: []const u8) SigningError!ParsedPrivateKey {
             const private_key = fields.require(0x04) catch
                 return error.InvalidSecretKey;
             if (!fields.done()) return error.InvalidSecretKey;
-            var private_outer = DerReader{ .bytes = private_key };
+            var private_outer = DerReader.init(private_key);
             const private_sequence = private_outer.require(0x30) catch
                 return error.InvalidSecretKey;
             if (!private_outer.done()) return error.InvalidSecretKey;
-            var private_fields = DerReader{ .bytes = private_sequence };
+            var private_fields = DerReader.init(private_sequence);
             const private_version = private_fields.require(0x02) catch
                 return error.InvalidSecretKey;
             if (!std.mem.eql(u8, private_version, "\x01")) {
@@ -2528,7 +2505,7 @@ fn parseEcPrivateKeyFields(
     var saw_parameters = false;
     var saw_public_key = false;
     while (!fields.done()) {
-        switch (fields.bytes[fields.offset]) {
+        switch (fields.peekTag().?) {
             0xa0 => {
                 if (saw_parameters or saw_public_key) {
                     return error.InvalidSecretKey;
@@ -2536,7 +2513,7 @@ fn parseEcPrivateKeyFields(
                 saw_parameters = true;
                 const parameters = fields.require(0xa0) catch
                     return error.InvalidSecretKey;
-                var parameter_fields = DerReader{ .bytes = parameters };
+                var parameter_fields = DerReader.init(parameters);
                 const curve_oid = parameter_fields.require(0x06) catch
                     return error.InvalidSecretKey;
                 if (!parameter_fields.done() or
@@ -2550,7 +2527,7 @@ fn parseEcPrivateKeyFields(
                 saw_public_key = true;
                 const public_wrapper = fields.require(0xa1) catch
                     return error.InvalidSecretKey;
-                var public_fields = DerReader{ .bytes = public_wrapper };
+                var public_fields = DerReader.init(public_wrapper);
                 const bit_string = public_fields.require(0x03) catch
                     return error.InvalidSecretKey;
                 if (!public_fields.done() or bit_string.len < 2 or

@@ -1,6 +1,7 @@
 //! Allocation-free RFC 5280 section 7.1 distinguished-name comparison.
 
 const std = @import("std");
+const crypto_der = @import("../crypto/der.zig");
 const stringprep = @import("stringprep.zig");
 
 pub const Error = error{
@@ -229,60 +230,8 @@ fn validateOid(value: []const u8) Error!void {
     if (!at_start) return error.InvalidName;
 }
 
-const Tlv = struct {
-    tag: u8,
-    value: []const u8,
-};
-
-const Reader = struct {
-    bytes: []const u8,
-    pos: usize = 0,
-
-    fn next(self: *Reader) Error!?Tlv {
-        if (self.pos == self.bytes.len) return null;
-        if (self.pos > self.bytes.len) return error.InvalidName;
-        const tag = self.bytes[self.pos];
-        self.pos += 1;
-        if (tag & 0x1f == 0x1f) return error.InvalidName;
-        const len = try self.readLength();
-        const end = std.math.add(usize, self.pos, len) catch
-            return error.InvalidName;
-        if (end > self.bytes.len) return error.InvalidName;
-        const value = self.bytes[self.pos..end];
-        self.pos = end;
-        return .{ .tag = tag, .value = value };
-    }
-
-    fn require(self: *Reader, tag: u8) Error!Tlv {
-        const value = (try self.next()) orelse return error.InvalidName;
-        if (value.tag != tag) return error.InvalidName;
-        return value;
-    }
-
-    fn readLength(self: *Reader) Error!usize {
-        if (self.pos >= self.bytes.len) return error.InvalidName;
-        const first = self.bytes[self.pos];
-        self.pos += 1;
-        if (first & 0x80 == 0) return first;
-        const count: usize = first & 0x7f;
-        if (count == 0 or count > @sizeOf(usize)) return error.InvalidName;
-        const end = std.math.add(usize, self.pos, count) catch
-            return error.InvalidName;
-        if (end > self.bytes.len or self.bytes[self.pos] == 0) {
-            return error.InvalidName;
-        }
-        var len: usize = 0;
-        for (self.bytes[self.pos..end]) |byte| {
-            len = std.math.mul(usize, len, 256) catch
-                return error.InvalidName;
-            len = std.math.add(usize, len, byte) catch
-                return error.InvalidName;
-        }
-        self.pos = end;
-        if (len < 128) return error.InvalidName;
-        return len;
-    }
-};
+const Tlv = crypto_der.Tlv;
+const Reader = crypto_der.Reader(error.InvalidName);
 
 test "RFC 5280 distinguished names compare attributes and string encodings" {
     const a =

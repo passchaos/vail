@@ -9,6 +9,7 @@ pub const key_wrap = @import("key_wrap.zig");
 pub const srtp_kdf = @import("kdf/srtp.zig");
 pub const blake2s = @import("hash/blake2s.zig");
 pub const chacha20_poly1305 = @import("aead/chacha20_poly1305.zig");
+pub const der = @import("der.zig");
 pub const ed25519 = @import("sign/ed25519.zig");
 pub const hpke = @import("kex/hpke.zig");
 pub const mac = @import("mac.zig");
@@ -42,8 +43,10 @@ test {
     _ = aes_ctr;
     _ = blake2s;
     _ = chacha20_poly1305;
+    _ = der;
     _ = ed25519;
     _ = hpke;
+    _ = mac;
     _ = mldsa;
     _ = memory;
     _ = mlkem;
@@ -53,6 +56,7 @@ test {
     _ = rsa;
     _ = sha256;
     _ = sha512;
+    _ = @import("signature_primitives.zig");
     _ = sm2;
     _ = sm3;
     _ = sm4;
