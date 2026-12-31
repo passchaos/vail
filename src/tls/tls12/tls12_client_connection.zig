@@ -227,6 +227,22 @@ const Pending = struct {
     }
 };
 
+pub const Prepared = struct {
+    allocator: std.mem.Allocator,
+    policy: handshake.Policy,
+    server_name: ?[]const u8,
+    server_verifier: auth.ClientVerifier,
+    client_identity: ?client_auth.ClientIdentity,
+    key_logger: ?key_log.Logger,
+    now_seconds: u64,
+    pending: Pending,
+
+    pub fn deinit(self: *Prepared) void {
+        self.pending.deinit();
+        self.* = undefined;
+    }
+};
+
 pub const Established = struct {
     allocator: std.mem.Allocator,
     read: tls12.TrafficState,
@@ -652,6 +668,36 @@ pub fn ClientConnection(
             config: Config,
             encoded_client_hello: []const u8,
         ) Error!Self {
+            var self: Self = undefined;
+            self.initFromPrepared(try initPreparedWithClientHello(
+                config,
+                encoded_client_hello,
+            ));
+            return self;
+        }
+
+        /// Initialize caller-owned storage from compact pre-ServerHello state.
+        pub fn initFromPrepared(self: *Self, prepared: Prepared) void {
+            self.*.allocator = prepared.allocator;
+            self.*.policy = prepared.policy;
+            self.*.server_name = prepared.server_name;
+            self.*.server_verifier = prepared.server_verifier;
+            self.*.client_identity = prepared.client_identity;
+            self.*.key_logger = prepared.key_logger;
+            self.*.now_seconds = prepared.now_seconds;
+            self.*.stage = .server_flight;
+            self.*.records.buffered = 0;
+            self.*.messages.buffered = 0;
+            self.*.pending = prepared.pending;
+        }
+
+        /// Validate `config` against a shared `encoded_client_hello` and return
+        /// compact pre-ServerHello state without reserving inline receive
+        /// buffers.
+        pub fn initPreparedWithClientHello(
+            config: Config,
+            encoded_client_hello: []const u8,
+        ) Error!Prepared {
             try validatePolicy(config.policy);
             if (config.resumption != null and config.ticket_resumption != null) {
                 return error.UnsupportedProfile;

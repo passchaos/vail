@@ -164,6 +164,52 @@ pub fn main(init: std.process.Init) !void {
             checksum,
         },
     );
+
+    const hp_iterations: usize = 2_000_000;
+    inline for (.{
+        traffic.Suite.aes_128_gcm_sha256,
+        traffic.Suite.aes_256_gcm_sha384,
+        traffic.Suite.sm4_gcm_sm3,
+        traffic.Suite.chacha20_poly1305_sha256,
+    }) |suite| {
+        const s: vail.tls.secret.Secret = switch (suite.hash()) {
+            .sha256 => .fromSha256(secret),
+            .sha384 => .fromSha384([_]u8{0x42} ** vail.tls.key_schedule.Sha384.secret_len),
+            .sm3 => .fromSm3(secret),
+        };
+        const hp_keys = try traffic.Keys.deriveChecked(suite, s, .{});
+        var hp_prepared = traffic.PreparedKeys.init(hp_keys);
+        defer hp_prepared.deinit();
+        var sample = [_]u8{0x5a} ** traffic.sample_len;
+
+        var hp_check: u64 = 0;
+        const oneshot_start = nowNs(init.io);
+        for (0..hp_iterations) |i| {
+            sample[0] = @truncate(i);
+            const mask = hp_keys.headerProtectionMask(sample);
+            hp_check +%= mask[0];
+        }
+        const oneshot_ns = nowNs(init.io) -| oneshot_start;
+
+        var prep_check: u64 = 0;
+        const prep_start = nowNs(init.io);
+        for (0..hp_iterations) |i| {
+            sample[0] = @truncate(i);
+            const mask = hp_prepared.headerProtectionMask(sample);
+            prep_check +%= mask[0];
+        }
+        const prep_ns = nowNs(init.io) -| prep_start;
+        std.debug.assert(hp_check == prep_check);
+        std.debug.print(
+            "hp {s}: oneshot={d} ns/op prepared={d} ns/op checksum={d}\n",
+            .{
+                @tagName(suite),
+                oneshot_ns / hp_iterations,
+                prep_ns / hp_iterations,
+                prep_check,
+            },
+        );
+    }
 }
 
 fn nowNs(io: std.Io) u64 {

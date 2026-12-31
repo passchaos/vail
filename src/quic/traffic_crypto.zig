@@ -480,14 +480,46 @@ const PreparedAead = union(enum) {
     }
 };
 
+const PreparedHp = union(enum) {
+    none,
+    aes_128: std.crypto.core.aes.AesEncryptCtx(std.crypto.core.aes.Aes128),
+    aes_256: std.crypto.core.aes.AesEncryptCtx(std.crypto.core.aes.Aes256),
+    sm4: sm4.KeySchedule,
+    chacha: [max_key_len]u8,
+
+    fn init(keys: Keys) PreparedHp {
+        return switch (keys.suite) {
+            .aes_128_gcm_sha256,
+            .aes_128_ccm_sha256,
+            => .{ .aes_128 = std.crypto.core.aes.Aes128.initEnc(
+                keys.hp[0..Aes128Gcm.key_length].*,
+            ) },
+            .aes_256_gcm_sha384 => .{
+                .aes_256 = std.crypto.core.aes.Aes256.initEnc(keys.hp),
+            },
+            .sm4_gcm_sm3,
+            .sm4_ccm_sm3,
+            => .{ .sm4 = sm4.KeySchedule.init(keys.hp[0..sm4.key_len].*) },
+            .chacha20_poly1305_sha256 => .{ .chacha = keys.hp },
+            .aes_128_ccm_8_sha256 => unreachable,
+        };
+    }
+
+    fn deinit(self: *PreparedHp) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(self));
+        self.* = undefined;
+    }
+};
+
 pub const PreparedKeys = struct {
     keys: Keys,
     prepared: PreparedAead = .none,
+    hp: PreparedHp = .none,
 
     /// Prepare packet-protection state for repeated operations with one key.
     /// AES, ChaCha20, and SM4 suites cache pure-Zig key schedules or parsed key
-    /// words and reusable MAC state so the hot packet path avoids repeating
-    /// key-dependent initialization.
+    /// words, header-protection schedules, and reusable MAC state so the hot
+    /// packet path avoids repeating key-dependent initialization.
     pub fn init(keys: Keys) PreparedKeys {
         return .{
             .keys = keys,
@@ -510,10 +542,12 @@ pub const PreparedKeys = struct {
                 ) },
                 .aes_128_ccm_8_sha256 => unreachable,
             },
+            .hp = PreparedHp.init(keys),
         };
     }
 
     pub fn deinit(self: *PreparedKeys) void {
+        self.hp.deinit();
         self.prepared.deinit();
         self.keys.deinit();
         self.* = undefined;
@@ -638,10 +672,55 @@ pub const PreparedKeys = struct {
         self: *const PreparedKeys,
         sample: [sample_len]u8,
     ) [mask_len]u8 {
-        return self.keys.headerProtectionMask(sample);
+        return switch (self.hp) {
+            .aes_128 => |*aes| blk: {
+                var encrypted: [sample_len]u8 = undefined;
+                aes.encrypt(&encrypted, &sample);
+                break :blk encrypted[0..mask_len].*;
+            },
+            .aes_256 => |*aes| blk: {
+                var encrypted: [sample_len]u8 = undefined;
+                aes.encrypt(&encrypted, &sample);
+                break :blk encrypted[0..mask_len].*;
+            },
+            .sm4 => |*schedule| schedule.encryptBlock(sample)[0..mask_len].*,
+            .chacha => |hp_key| blk: {
+                const counter = std.mem.readInt(u32, sample[0..4], .little);
+                const nonce = sample[4..16].*;
+                var mask: [mask_len]u8 = undefined;
+                ChaCha20IETF.stream(&mask, counter, hp_key, nonce);
+                break :blk mask;
+            },
+            .none => self.keys.headerProtectionMask(sample),
+        };
     }
 };
 
 pub fn packetNonce(iv: [iv_len]u8, packet_number: u64) [iv_len]u8 {
     return common.packetNonce(iv, packet_number);
+}
+
+test "QUIC PreparedKeys cached header protection matches one-shot Keys" {
+    const sample = [_]u8{0x5a} ** sample_len;
+    inline for (.{
+        Suite.aes_128_gcm_sha256,
+        Suite.aes_128_ccm_sha256,
+        Suite.aes_256_gcm_sha384,
+        Suite.chacha20_poly1305_sha256,
+        Suite.sm4_gcm_sm3,
+        Suite.sm4_ccm_sm3,
+    }) |suite| {
+        const s: tls_secret.Secret = switch (suite.hash()) {
+            .sha256 => .fromSha256([_]u8{0x31} ** 32),
+            .sha384 => .fromSha384([_]u8{0x32} ** 48),
+            .sm3 => .fromSm3([_]u8{0x33} ** 32),
+        };
+        const keys = try Keys.deriveChecked(suite, s, labels_v1);
+        var prepared = PreparedKeys.init(keys);
+        defer prepared.deinit();
+        try std.testing.expectEqual(
+            keys.headerProtectionMask(sample),
+            prepared.headerProtectionMask(sample),
+        );
+    }
 }

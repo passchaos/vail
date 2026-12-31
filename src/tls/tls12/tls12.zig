@@ -471,11 +471,26 @@ pub fn deriveKeyPair(
     };
 }
 
+const PreparedAead = union(enum) {
+    none,
+    aes_gcm: prepared_aes_gcm.Context,
+    chacha: prepared_chacha.Context,
+
+    fn deinit(self: *PreparedAead) void {
+        switch (self.*) {
+            .none => {},
+            .aes_gcm => |*context| context.deinit(),
+            .chacha => |*context| context.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
 pub const Keys = struct {
     suite: Suite,
     key: [max_key_len]u8,
     fixed_iv: [max_iv_len]u8,
-    aes_gcm: ?prepared_aes_gcm.Context = null,
+    prepared: PreparedAead = .none,
 
     pub fn init(
         suite: Suite,
@@ -493,22 +508,22 @@ pub const Keys = struct {
         };
         @memcpy(result.key[0..key_bytes.len], key_bytes);
         @memcpy(result.fixed_iv[0..fixed_iv_bytes.len], fixed_iv_bytes);
-        result.aes_gcm = switch (suite) {
+        result.prepared = switch (suite) {
             .ecdhe_ecdsa_aes_128_gcm_sha256,
             .ecdhe_rsa_aes_128_gcm_sha256,
-            => prepared_aes_gcm.Context.init128(result.key[0..16].*),
+            => .{ .aes_gcm = prepared_aes_gcm.Context.init128(result.key[0..16].*) },
             .ecdhe_ecdsa_aes_256_gcm_sha384,
             .ecdhe_rsa_aes_256_gcm_sha384,
-            => prepared_aes_gcm.Context.init256(result.key),
+            => .{ .aes_gcm = prepared_aes_gcm.Context.init256(result.key) },
             .ecdhe_rsa_chacha20_poly1305_sha256,
             .ecdhe_ecdsa_chacha20_poly1305_sha256,
-            => null,
+            => .{ .chacha = prepared_chacha.Context.init(result.key) },
         };
         return result;
     }
 
     pub fn deinit(self: *Keys) void {
-        if (self.aes_gcm) |*context| context.deinit();
+        self.prepared.deinit();
         std.crypto.secureZero(u8, &self.key);
         std.crypto.secureZero(u8, &self.fixed_iv);
         self.* = undefined;
@@ -556,7 +571,7 @@ pub const Keys = struct {
                 var nonce: [12]u8 = undefined;
                 nonce[0..4].* = self.fixed_iv[0..4].*;
                 nonce[4..12].* = explicit;
-                self.aes_gcm.?.encrypt(
+                self.prepared.aes_gcm.encrypt(
                     ciphertext,
                     tag,
                     plaintext,
@@ -566,14 +581,23 @@ pub const Keys = struct {
             },
             .ecdhe_rsa_chacha20_poly1305_sha256,
             .ecdhe_ecdsa_chacha20_poly1305_sha256,
-            => prepared_chacha.encrypt(
-                ciphertext,
-                tag,
-                plaintext,
-                &additional_data,
-                xorSequence(self.fixed_iv, sequence_number),
-                self.key,
-            ),
+            => switch (self.prepared) {
+                .chacha => |*context| context.encrypt(
+                    ciphertext,
+                    tag,
+                    plaintext,
+                    &additional_data,
+                    xorSequence(self.fixed_iv, sequence_number),
+                ),
+                else => prepared_chacha.encrypt(
+                    ciphertext,
+                    tag,
+                    plaintext,
+                    &additional_data,
+                    xorSequence(self.fixed_iv, sequence_number),
+                    self.key,
+                ),
+            },
         }
         return total_len;
     }
@@ -608,7 +632,7 @@ pub const Keys = struct {
                 var nonce: [12]u8 = undefined;
                 nonce[0..4].* = self.fixed_iv[0..4].*;
                 nonce[4..12].* = encoded[header_len..][0..8].*;
-                self.aes_gcm.?.decrypt(
+                self.prepared.aes_gcm.decrypt(
                     plaintext[0..ciphertext_len],
                     ciphertext,
                     tag,
@@ -618,14 +642,23 @@ pub const Keys = struct {
             },
             .ecdhe_rsa_chacha20_poly1305_sha256,
             .ecdhe_ecdsa_chacha20_poly1305_sha256,
-            => prepared_chacha.decrypt(
-                plaintext[0..ciphertext_len],
-                ciphertext,
-                tag,
-                &additional_data,
-                xorSequence(self.fixed_iv, sequence_number),
-                self.key,
-            ) catch return error.AuthenticationFailed,
+            => switch (self.prepared) {
+                .chacha => |*context| context.decrypt(
+                    plaintext[0..ciphertext_len],
+                    ciphertext,
+                    tag,
+                    &additional_data,
+                    xorSequence(self.fixed_iv, sequence_number),
+                ) catch return error.AuthenticationFailed,
+                else => prepared_chacha.decrypt(
+                    plaintext[0..ciphertext_len],
+                    ciphertext,
+                    tag,
+                    &additional_data,
+                    xorSequence(self.fixed_iv, sequence_number),
+                    self.key,
+                ) catch return error.AuthenticationFailed,
+            },
         }
         return .{ .content_type = encoded[0], .len = ciphertext_len };
     }

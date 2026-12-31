@@ -61,6 +61,35 @@ pub const Context = union(enum) {
         }
     }
 
+    pub fn encryptWithTrailer(
+        self: *const Context,
+        ciphertext: []u8,
+        tag: *[16]u8,
+        plaintext: []const u8,
+        trailer: []const u8,
+        associated_data: []const u8,
+        nonce: [12]u8,
+    ) void {
+        switch (self.*) {
+            .aes_128 => |*context| context.encryptWithTrailer(
+                ciphertext,
+                tag,
+                plaintext,
+                trailer,
+                associated_data,
+                nonce,
+            ),
+            .aes_256 => |*context| context.encryptWithTrailer(
+                ciphertext,
+                tag,
+                plaintext,
+                trailer,
+                associated_data,
+                nonce,
+            ),
+        }
+    }
+
     pub fn decrypt(
         self: *const Context,
         plaintext: []u8,
@@ -176,6 +205,103 @@ fn AesGcm(comptime Aes: type) type {
                 plaintext,
                 counter,
             );
+            ghash_accelerated.create(
+                &self.ghash,
+                tag,
+                associated_data,
+                ciphertext,
+            );
+            xorTag(tag, tag_mask);
+        }
+
+        /// Encrypt `plaintext || trailer` directly into `ciphertext` without
+        /// copying whole 16-byte blocks of `plaintext` into a staging buffer.
+        /// `trailer.len` must be at most 256 bytes. `ciphertext` and
+        /// `plaintext` must be disjoint or share the same start pointer.
+        pub fn encryptWithTrailer(
+            self: *const Self,
+            ciphertext: []u8,
+            tag: *[tag_length]u8,
+            plaintext: []const u8,
+            trailer: []const u8,
+            associated_data: []const u8,
+            nonce: [nonce_length]u8,
+        ) void {
+            std.debug.assert(trailer.len <= 256);
+            std.debug.assert(ciphertext.len == plaintext.len + trailer.len);
+            std.debug.assert(ciphertext.len <= 16 * ((1 << 32) - 2));
+
+            var counter: [Aes.block.block_length]u8 = undefined;
+            counter[0..nonce_length].* = nonce;
+            std.mem.writeInt(u32, counter[nonce_length..][0..4], 1, .big);
+
+            var tag_mask: [tag_length]u8 = undefined;
+            defer std.crypto.secureZero(u8, &tag_mask);
+
+            const full_len = plaintext.len & ~(Aes.block.block_length - 1);
+            const rem_len = plaintext.len - full_len;
+            const tail_len = rem_len + trailer.len;
+            var tail: [Aes.block.block_length - 1 + 256]u8 = undefined;
+            defer std.crypto.secureZero(u8, tail[0..tail_len]);
+            if (rem_len > 0) @memcpy(tail[0..rem_len], plaintext[full_len..]);
+            if (trailer.len > 0) @memcpy(tail[rem_len..tail_len], trailer);
+
+            if (comptime aes_gcm_arm64.enabled) {
+                self.aes.encrypt(&tag_mask, &counter);
+                std.mem.writeInt(
+                    u32,
+                    counter[nonce_length..][0..4],
+                    2,
+                    .big,
+                );
+                self.encryptStitchedWithTail(
+                    ciphertext,
+                    tag,
+                    plaintext[0..full_len],
+                    tail[0..tail_len],
+                    associated_data,
+                    counter,
+                    tag_mask,
+                );
+                return;
+            }
+
+            if (full_len > 0) {
+                aes_ctr.xorWithTagMask(
+                    Aes,
+                    self.aes,
+                    &tag_mask,
+                    ciphertext[0..full_len],
+                    plaintext[0..full_len],
+                    counter,
+                );
+                if (tail_len > 0) {
+                    const tail_counter: u32 =
+                        2 + @as(u32, @intCast(full_len / Aes.block.block_length));
+                    std.mem.writeInt(
+                        u32,
+                        counter[nonce_length..][0..4],
+                        tail_counter,
+                        .big,
+                    );
+                    aes_ctr.xor(
+                        Aes,
+                        self.aes,
+                        ciphertext[full_len..],
+                        tail[0..tail_len],
+                        counter,
+                    );
+                }
+            } else {
+                aes_ctr.xorWithTagMask(
+                    Aes,
+                    self.aes,
+                    &tag_mask,
+                    ciphertext,
+                    tail[0..tail_len],
+                    counter,
+                );
+            }
             ghash_accelerated.create(
                 &self.ghash,
                 tag,
@@ -307,6 +433,94 @@ fn AesGcm(comptime Aes: type) type {
                     &self.ghash,
                     accumulator,
                     ciphertext[full_len..],
+                );
+            }
+
+            var lengths: [Ghash.block_length]u8 = undefined;
+            std.mem.writeInt(
+                u64,
+                lengths[0..8],
+                @as(u64, @intCast(associated_data.len)) * 8,
+                .big,
+            );
+            std.mem.writeInt(
+                u64,
+                lengths[8..16],
+                @as(u64, @intCast(ciphertext.len)) * 8,
+                .big,
+            );
+            accumulator = ghash_accelerated.absorbPadded(
+                &self.ghash,
+                accumulator,
+                &lengths,
+            );
+            std.mem.writeInt(u128, tag, accumulator, .big);
+            xorTag(tag, tag_mask);
+        }
+
+        fn encryptStitchedWithTail(
+            self: *const Self,
+            ciphertext: []u8,
+            tag: *[tag_length]u8,
+            full_plaintext: []const u8,
+            tail: []const u8,
+            associated_data: []const u8,
+            initial_counter: [Aes.block.block_length]u8,
+            tag_mask: [tag_length]u8,
+        ) void {
+            std.debug.assert(full_plaintext.len % Aes.block.block_length == 0);
+            std.debug.assert(ciphertext.len == full_plaintext.len + tail.len);
+
+            var accumulator = ghash_accelerated.absorbPadded(
+                &self.ghash,
+                0,
+                associated_data,
+            );
+
+            const full_len = full_plaintext.len;
+            const tail_full = tail.len & ~(Aes.block.block_length - 1);
+            var counter = initial_counter;
+            if (full_len > 0 or tail_full > 0) {
+                var xi: [Ghash.block_length]u8 = undefined;
+                defer std.crypto.secureZero(u8, &xi);
+                std.mem.writeInt(u128, &xi, accumulator, .big);
+                if (full_len > 0) {
+                    aes_gcm_arm64.encrypt(
+                        &self.stitched.key,
+                        &self.stitched.htable,
+                        &xi,
+                        &counter,
+                        ciphertext[0..full_len],
+                        full_plaintext,
+                    );
+                }
+                if (tail_full > 0) {
+                    aes_gcm_arm64.encrypt(
+                        &self.stitched.key,
+                        &self.stitched.htable,
+                        &xi,
+                        &counter,
+                        ciphertext[full_len..][0..tail_full],
+                        tail[0..tail_full],
+                    );
+                }
+                accumulator = std.mem.readInt(u128, &xi, .big);
+            }
+
+            const remainder = tail[tail_full..];
+            if (remainder.len > 0) {
+                const rem_offset = full_len + tail_full;
+                aes_ctr.xor(
+                    Aes,
+                    self.aes,
+                    ciphertext[rem_offset..],
+                    remainder,
+                    counter,
+                );
+                accumulator = ghash_accelerated.absorbPadded(
+                    &self.ghash,
+                    accumulator,
+                    ciphertext[rem_offset..],
                 );
             }
 
@@ -820,4 +1034,48 @@ fn hexBytes(comptime hex: []const u8) ![hex.len / 2]u8 {
     var bytes: [hex.len / 2]u8 = undefined;
     _ = try std.fmt.hexToBytes(&bytes, hex);
     return bytes;
+}
+
+test "prepared AES-GCM encryptWithTrailer matches contiguous encrypt across boundaries" {
+    const key128 = [_]u8{0x2b} ** 16;
+    const key256 = [_]u8{0x4d} ** 32;
+    const nonce = [_]u8{0x71} ** 12;
+    const aad = "TLS13";
+    var contexts = [_]Context{
+        Context.init128(key128),
+        Context.init256(key256),
+    };
+    defer for (&contexts) |*ctx| ctx.deinit();
+
+    const pt_lens = [_]usize{ 0, 1, 15, 16, 17, 31, 32, 255, 256, 257, 1200, 1201 };
+    const tr_lens = [_]usize{ 0, 1, 15, 16, 17, 32, 256 };
+    var full_input: [1201 + 256]u8 = undefined;
+    for (&full_input, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+
+    var expected_ct: [1201 + 256]u8 = undefined;
+    var actual_ct: [1201 + 256]u8 = undefined;
+    var inplace_buf: [1201 + 256]u8 = undefined;
+    var expected_tag: [16]u8 = undefined;
+    var actual_tag: [16]u8 = undefined;
+    var inplace_tag: [16]u8 = undefined;
+
+    for (&contexts) |*ctx| {
+        for (pt_lens) |pt_len| {
+            for (tr_lens) |tr_len| {
+                const total = pt_len + tr_len;
+                const pt = full_input[0..pt_len];
+                const tr = full_input[pt_len..total];
+                ctx.encrypt(expected_ct[0..total], &expected_tag, full_input[0..total], aad, nonce);
+                ctx.encryptWithTrailer(actual_ct[0..total], &actual_tag, pt, tr, aad, nonce);
+                try std.testing.expectEqualSlices(u8, expected_ct[0..total], actual_ct[0..total]);
+                try std.testing.expectEqual(expected_tag, actual_tag);
+
+                // Exact in-place: ciphertext.ptr == plaintext.ptr.
+                @memcpy(inplace_buf[0..pt_len], pt);
+                ctx.encryptWithTrailer(inplace_buf[0..total], &inplace_tag, inplace_buf[0..pt_len], tr, aad, nonce);
+                try std.testing.expectEqualSlices(u8, expected_ct[0..total], inplace_buf[0..total]);
+                try std.testing.expectEqual(expected_tag, inplace_tag);
+            }
+        }
+    }
 }

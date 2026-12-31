@@ -80,22 +80,35 @@ pub fn ClientConnection(
             event: ?ReceiveIntoEvent,
         };
 
-        const State = enum {
-            negotiating,
-            tls13,
-            tls12,
+        const Negotiating = struct {
+            tls13: Tls13.Prepared,
+            tls12: client12.Prepared,
+            records: stream.RecordDeframer = .{},
+            messages: stream.HandshakeReassembler(
+                @min(max_server_flight_len, stream.max_server_hello_len),
+            ) = .{},
+            server_prefix: std.ArrayList(u8) = .empty,
+
+            fn deinit(self: *Negotiating, allocator: std.mem.Allocator) void {
+                self.tls13.deinit();
+                self.tls12.deinit();
+                self.server_prefix.deinit(allocator);
+                self.* = undefined;
+            }
+        };
+
+        /// Only the active phase's state is retained. Keeping `.negotiating`,
+        /// `.tls13`, and `.tls12` in a tagged union avoids reserving both
+        /// protocol engines' large inline receive buffers simultaneously.
+        const Engine = union(enum) {
+            negotiating: Negotiating,
+            tls13: Tls13,
+            tls12: Tls12,
             failed,
         };
 
         allocator: std.mem.Allocator,
-        state: State,
-        tls13: Tls13,
-        tls12: Tls12,
-        records: stream.RecordDeframer = .{},
-        messages: stream.HandshakeReassembler(
-            @min(max_server_flight_len, stream.max_server_hello_len),
-        ) = .{},
-        server_prefix: std.ArrayList(u8) = .empty,
+        engine: Engine,
 
         pub fn init(
             config: Config,
@@ -147,8 +160,8 @@ pub fn ClientConnection(
             } else if (config.tls12.request_session_ticket) {
                 tls13_config.tls12_session_ticket = &.{};
             }
-            var tls13 = try Tls13.init(tls13_config, output);
-            errdefer tls13.deinit();
+            var tls13_prepared = try Tls13.initPrepared(tls13_config, output);
+            errdefer tls13_prepared.deinit();
             if (output.items.len - output_start < record.header_len) {
                 return error.InvalidUnifiedClientHello;
             }
@@ -166,19 +179,22 @@ pub fn ClientConnection(
             {
                 return error.InvalidUnifiedClientHello;
             }
-            var tls12 = try Tls12.initWithClientHello(config.tls12, hello);
-            errdefer tls12.deinit();
+            var tls12_prepared = try Tls12.initPreparedWithClientHello(
+                config.tls12,
+                hello,
+            );
+            errdefer tls12_prepared.deinit();
             self.*.allocator = config.tls13.allocator;
-            self.*.state = .negotiating;
-            self.*.tls13 = tls13;
-            self.*.tls12 = tls12;
-            self.*.records.buffered = 0;
-            self.*.messages.buffered = 0;
-            self.*.server_prefix = .empty;
+            self.*.engine = .{ .negotiating = undefined };
+            self.*.engine.negotiating.tls13 = tls13_prepared;
+            self.*.engine.negotiating.tls12 = tls12_prepared;
+            self.*.engine.negotiating.records.buffered = 0;
+            self.*.engine.negotiating.messages.buffered = 0;
+            self.*.engine.negotiating.server_prefix = .empty;
         }
 
         pub fn protocol(self: *const Self) ?Protocol {
-            return switch (self.state) {
+            return switch (self.engine) {
                 .tls13 => Protocol.tls13,
                 .tls12 => Protocol.tls12,
                 else => null,
@@ -186,17 +202,17 @@ pub fn ClientConnection(
         }
 
         pub fn deinit(self: *Self) void {
-            switch (self.state) {
-                .negotiating => {
-                    self.tls13.deinit();
-                    self.tls12.deinit();
-                },
-                .tls13 => self.tls13.deinit(),
-                .tls12 => self.tls12.deinit(),
+            self.deinitEngine();
+            self.* = undefined;
+        }
+
+        fn deinitEngine(self: *Self) void {
+            switch (self.engine) {
+                .negotiating => |*neg| neg.deinit(self.allocator),
+                .tls13 => |*conn| conn.deinit(),
+                .tls12 => |*conn| conn.deinit(),
                 .failed => {},
             }
-            self.server_prefix.deinit(self.allocator);
-            self.* = undefined;
         }
 
         pub fn receive(
@@ -233,26 +249,26 @@ pub fn ClientConnection(
             output: *std.ArrayList(u8),
             established_output: *Established,
         ) Error!ReceiveIntoResult {
-            return switch (self.state) {
+            return switch (self.engine) {
                 .negotiating => self.receiveNegotiatingInto(
                     input,
                     output,
                     established_output,
                 ) catch |err| {
-                    self.failNegotiating();
+                    self.failEngine();
                     return err;
                 },
-                .tls13 => blk: {
+                .tls13 => |*conn| blk: {
                     established_output.* = .{ .tls13 = undefined };
-                    break :blk wrap13(try self.tls13.receiveInto(
+                    break :blk wrap13(try conn.receiveInto(
                         input,
                         output,
                         &established_output.tls13,
                     ));
                 },
-                .tls12 => blk: {
+                .tls12 => |*conn| blk: {
                     established_output.* = .{ .tls12 = undefined };
-                    break :blk wrap12(try self.tls12.receiveInto(
+                    break :blk wrap12(try conn.receiveInto(
                         input,
                         output,
                         &established_output.tls12,
@@ -268,7 +284,8 @@ pub fn ClientConnection(
             output: *std.ArrayList(u8),
             established_output: *Established,
         ) Error!ReceiveIntoResult {
-            const framed_result = try self.records.push(input);
+            const neg = &self.engine.negotiating;
+            const framed_result = try neg.records.push(input);
             const framed = framed_result.framed orelse return .{
                 .consumed = framed_result.consumed,
                 .event = null,
@@ -276,8 +293,8 @@ pub fn ClientConnection(
             if (framed.content_type != record.content_type_handshake) {
                 return error.UnexpectedRecord;
             }
-            try self.server_prefix.appendSlice(self.allocator, framed.bytes);
-            const message_result = try self.messages.push(framed.fragment);
+            try neg.server_prefix.appendSlice(self.allocator, framed.bytes);
+            const message_result = try neg.messages.push(framed.fragment);
             const message = message_result.message orelse return .{
                 .consumed = framed_result.consumed,
                 .event = null,
@@ -287,21 +304,24 @@ pub fn ClientConnection(
             }
             const is_tls13 = server_hello.isHelloRetryRequest(message) or
                 (server_hello.parseServerHello(message) catch null) != null;
-            std.debug.assert(self.state == .negotiating);
+
+            var server_prefix = neg.server_prefix;
+            defer server_prefix.deinit(self.allocator);
             if (is_tls13) {
-                self.tls12.deinit();
-                self.state = .tls13;
+                const tls13_prepared = neg.tls13;
+                neg.tls12.deinit();
+                self.engine = .{ .tls13 = undefined };
+                self.engine.tls13.initFromPrepared(tls13_prepared);
                 established_output.* = .{ .tls13 = undefined };
                 const delegated = try replayPrefixInto(
                     Tls13,
                     Tls13.ReceiveIntoResult,
                     Tls13.Established,
-                    &self.tls13,
-                    self.server_prefix.items,
+                    &self.engine.tls13,
+                    server_prefix.items,
                     output,
                     &established_output.tls13,
                 );
-                self.server_prefix.clearRetainingCapacity();
                 return .{
                     .consumed = framed_result.consumed,
                     .event = if (delegated.event) |event|
@@ -310,19 +330,20 @@ pub fn ClientConnection(
                         null,
                 };
             }
-            self.tls13.deinit();
-            self.state = .tls12;
+            const tls12_prepared = neg.tls12;
+            neg.tls13.deinit();
+            self.engine = .{ .tls12 = undefined };
+            self.engine.tls12.initFromPrepared(tls12_prepared);
             established_output.* = .{ .tls12 = undefined };
             const delegated = try replayPrefixInto(
                 Tls12,
                 client12.ReceiveIntoResult,
                 client12.Established,
-                &self.tls12,
-                self.server_prefix.items,
+                &self.engine.tls12,
+                server_prefix.items,
                 output,
                 &established_output.tls12,
             );
-            self.server_prefix.clearRetainingCapacity();
             return .{
                 .consumed = framed_result.consumed,
                 .event = if (delegated.event) |event|
@@ -332,12 +353,9 @@ pub fn ClientConnection(
             };
         }
 
-        fn failNegotiating(self: *Self) void {
-            if (self.state == .negotiating) {
-                self.tls13.deinit();
-                self.tls12.deinit();
-            }
-            self.state = .failed;
+        fn failEngine(self: *Self) void {
+            self.deinitEngine();
+            self.engine = .failed;
         }
 
         fn wrap13(result: Tls13.ReceiveIntoResult) ReceiveIntoResult {
@@ -488,5 +506,9 @@ test "versioned ClientHello carries a TLS 1.2 session ticket" {
 
 test "versioned client bounds negotiation buffers" {
     const Client = ClientConnection(256 * 1024, 64 * 1024);
+    const Tls13 = client13.ClientConnection(256 * 1024, 64 * 1024);
+    const Tls12 = client12.ClientConnection(256 * 1024, 64 * 1024);
     try std.testing.expect(@sizeOf(Client) < 512 * 1024);
+    // Tagged-union storage must not add both protocol engines' inline buffers.
+    try std.testing.expect(@sizeOf(Client) <= @max(@sizeOf(Tls13), @sizeOf(Tls12)) + 64);
 }

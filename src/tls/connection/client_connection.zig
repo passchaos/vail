@@ -428,6 +428,61 @@ pub fn ClientConnection(
         pending: PendingHandshake = undefined,
         has_pending: bool = false,
 
+        pub const Prepared = struct {
+            allocator: std.mem.Allocator,
+            server_verifier: auth.ClientVerifier,
+            server_certificate_type: auth.CertificateType,
+            server_name: ?[]const u8,
+            client_identity: ?client_auth.ClientIdentity,
+            request_resumption: bool,
+            ticket_request: ?client_hello.TicketRequest,
+            application_settings: []const application_settings.Setting,
+            application_settings_codepoint: application_settings.Codepoint,
+            random: [32]u8,
+            cipher_suites: []const cipher_suite.Suite,
+            additional_cipher_suites: []const u16,
+            supported_versions: []const u16,
+            signature_schemes: []const u16,
+            certificate_signature_schemes: ?[]const u16,
+            offer_extended_master_secret: bool,
+            alpn_protocols: []const []const u8,
+            request_ocsp: bool,
+            request_ocsp_multi: bool,
+            certificate_compression_algorithms: []const certificate_compression.Algorithm,
+            max_decompressed_certificate_len: usize,
+            record_size_limit: ?u16,
+            certificate_authorities: []const []const u8,
+            key_logger: ?key_log.Logger,
+            client_hello_bytes: ?[]u8,
+            exchange: ?key_exchange.ClientExchange,
+            retry_material: ?key_exchange.ClientKeyMaterial,
+            ech_context: ?ech.ClientContext,
+            ech_outer_random: ?[32]u8,
+            ech_outer_client_hello_bytes: ?[]u8,
+            resumption: ?StoredPsk,
+            early_write: ?traffic.State,
+
+            pub fn deinit(self: *Prepared) void {
+                if (self.exchange) |*exchange| exchange.deinit();
+                self.exchange = null;
+                if (self.retry_material) |*retry| retry.wipe();
+                self.retry_material = null;
+                if (self.early_write) |*early| early.deinit();
+                self.early_write = null;
+                if (self.resumption) |*resumption| resumption.deinit();
+                self.resumption = null;
+                if (self.ech_context) |*context| context.deinit();
+                self.ech_context = null;
+                if (self.client_hello_bytes) |bytes| self.allocator.free(bytes);
+                self.client_hello_bytes = null;
+                if (self.ech_outer_client_hello_bytes) |bytes| {
+                    self.allocator.free(bytes);
+                }
+                self.ech_outer_client_hello_bytes = null;
+                self.* = undefined;
+            }
+        };
+
         /// Consume `config.key_material`, append a complete plaintext
         /// ClientHello record to `output`, and retain the transcript/private
         /// state required for ServerHello.
@@ -447,6 +502,70 @@ pub fn ClientConnection(
             config: Config,
             output: *std.ArrayList(u8),
         ) Error!void {
+            self.initFromPrepared(try initPrepared(config, output));
+        }
+
+        /// Initialize a connection in place from `initPrepared` without
+        /// staging large receive buffers while version negotiation is pending.
+        pub fn initFromPrepared(self: *Self, prepared: Prepared) void {
+            self.*.allocator = prepared.allocator;
+            self.*.server_verifier = prepared.server_verifier;
+            self.*.server_certificate_type = prepared.server_certificate_type;
+            self.*.server_name = prepared.server_name;
+            self.*.client_identity = prepared.client_identity;
+            self.*.request_resumption = prepared.request_resumption;
+            self.*.ticket_request = prepared.ticket_request;
+            self.*.application_settings = prepared.application_settings;
+            self.*.application_settings_codepoint =
+                prepared.application_settings_codepoint;
+            self.*.random = prepared.random;
+            self.*.cipher_suites = prepared.cipher_suites;
+            self.*.additional_cipher_suites = prepared.additional_cipher_suites;
+            self.*.supported_versions = prepared.supported_versions;
+            self.*.signature_schemes = prepared.signature_schemes;
+            self.*.certificate_signature_schemes =
+                prepared.certificate_signature_schemes;
+            self.*.offer_extended_master_secret =
+                prepared.offer_extended_master_secret;
+            self.*.alpn_protocols = prepared.alpn_protocols;
+            self.*.request_ocsp = prepared.request_ocsp;
+            self.*.request_ocsp_multi = prepared.request_ocsp_multi;
+            self.*.certificate_compression_algorithms =
+                prepared.certificate_compression_algorithms;
+            self.*.max_decompressed_certificate_len =
+                prepared.max_decompressed_certificate_len;
+            self.*.record_size_limit = prepared.record_size_limit;
+            self.*.certificate_authorities = prepared.certificate_authorities;
+            self.*.key_logger = prepared.key_logger;
+            self.*.stage = .server_hello;
+            self.*.client_hello_bytes = prepared.client_hello_bytes;
+            self.*.exchange = prepared.exchange;
+            self.*.retry_material = prepared.retry_material;
+            self.*.retry_transcript = null;
+            self.*.retry_suite = null;
+            self.*.ech_context = prepared.ech_context;
+            self.*.ech_outer_random = prepared.ech_outer_random;
+            self.*.ech_outer_client_hello_bytes =
+                prepared.ech_outer_client_hello_bytes;
+            self.*.ech_hrr_accepted = false;
+            self.*.ech_rejected = false;
+            self.*.ech_accepted = false;
+            self.*.retried = false;
+            self.*.saw_retry_change_cipher_spec = false;
+            self.*.resumption = prepared.resumption;
+            self.*.early_write = prepared.early_write;
+            self.*.early_data_sent = 0;
+            self.*.records.buffered = 0;
+            self.*.hello_messages.buffered = 0;
+            self.*.has_pending = false;
+        }
+
+        /// Emit the ClientHello and return compact pre-ServerHello state
+        /// without reserving inline record or handshake receive buffers.
+        pub fn initPrepared(
+            config: Config,
+            output: *std.ArrayList(u8),
+        ) Error!Prepared {
             if (config.client_identity) |identity| try identity.validate();
             if (config.ech != null and
                 (config.tls12_session_ticket != null or
@@ -680,58 +799,43 @@ pub fn ClientConnection(
                 }
             }
             errdefer if (early_write) |*state| state.deinit();
-            self.*.allocator = config.allocator;
-            self.*.server_verifier = config.server_verifier;
-            self.*.server_certificate_type = config.server_certificate_type;
-            self.*.server_name = config.server_name;
-            self.*.client_identity = config.client_identity;
-            self.*.request_resumption = config.request_resumption;
-            self.*.ticket_request = config.ticket_request;
-            self.*.application_settings = config.application_settings;
-            self.*.application_settings_codepoint =
-                config.application_settings_codepoint;
-            self.*.random = config.random;
-            self.*.cipher_suites = config.cipher_suites;
-            self.*.additional_cipher_suites = config.additional_cipher_suites;
-            self.*.supported_versions = config.supported_versions;
-            self.*.signature_schemes = config.signature_schemes;
-            self.*.certificate_signature_schemes =
-                config.certificate_signature_schemes;
-            self.*.offer_extended_master_secret =
-                config.offer_extended_master_secret;
-            self.*.alpn_protocols = config.alpn_protocols;
-            self.*.request_ocsp = config.request_ocsp;
-            self.*.request_ocsp_multi = config.request_ocsp_multi;
-            self.*.certificate_compression_algorithms =
-                config.certificate_compression_algorithms;
-            self.*.max_decompressed_certificate_len =
-                config.max_decompressed_certificate_len;
-            self.*.record_size_limit = config.record_size_limit;
-            self.*.certificate_authorities = config.certificate_authorities;
-            self.*.key_logger = config.key_log;
-            self.*.stage = .server_hello;
-            self.*.client_hello_bytes = owned_hello;
-            self.*.exchange = exchange;
-            self.*.retry_material = retry_material;
-            self.*.retry_transcript = null;
-            self.*.retry_suite = null;
-            self.*.ech_context = ech_context;
-            self.*.ech_outer_random = if (config.ech) |value|
-                value.outer_random
-            else
-                null;
-            self.*.ech_outer_client_hello_bytes = owned_outer_hello;
-            self.*.ech_hrr_accepted = false;
-            self.*.ech_rejected = false;
-            self.*.ech_accepted = false;
-            self.*.retried = false;
-            self.*.saw_retry_change_cipher_spec = false;
-            self.*.resumption = resumption;
-            self.*.early_write = early_write;
-            self.*.early_data_sent = 0;
-            self.*.records.buffered = 0;
-            self.*.hello_messages.buffered = 0;
-            self.*.has_pending = false;
+            return .{
+                .allocator = config.allocator,
+                .server_verifier = config.server_verifier,
+                .server_certificate_type = config.server_certificate_type,
+                .server_name = config.server_name,
+                .client_identity = config.client_identity,
+                .request_resumption = config.request_resumption,
+                .ticket_request = config.ticket_request,
+                .application_settings = config.application_settings,
+                .application_settings_codepoint = config.application_settings_codepoint,
+                .random = config.random,
+                .cipher_suites = config.cipher_suites,
+                .additional_cipher_suites = config.additional_cipher_suites,
+                .supported_versions = config.supported_versions,
+                .signature_schemes = config.signature_schemes,
+                .certificate_signature_schemes = config.certificate_signature_schemes,
+                .offer_extended_master_secret = config.offer_extended_master_secret,
+                .alpn_protocols = config.alpn_protocols,
+                .request_ocsp = config.request_ocsp,
+                .request_ocsp_multi = config.request_ocsp_multi,
+                .certificate_compression_algorithms = config.certificate_compression_algorithms,
+                .max_decompressed_certificate_len = config.max_decompressed_certificate_len,
+                .record_size_limit = config.record_size_limit,
+                .certificate_authorities = config.certificate_authorities,
+                .key_logger = config.key_log,
+                .client_hello_bytes = owned_hello,
+                .exchange = exchange,
+                .retry_material = retry_material,
+                .ech_context = ech_context,
+                .ech_outer_random = if (config.ech) |value|
+                    value.outer_random
+                else
+                    null,
+                .ech_outer_client_hello_bytes = owned_outer_hello,
+                .resumption = resumption,
+                .early_write = early_write,
+            };
         }
 
         pub fn deinit(self: *Self) void {

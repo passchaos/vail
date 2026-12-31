@@ -50,6 +50,7 @@ const PreparedAead = union(enum) {
     aes_gcm: prepared_aes_gcm.Context,
     aes_ccm: aes_ccm.Aes128Ccm,
     aes_ccm_8: aes_ccm.Aes128Ccm8,
+    chacha: prepared_chacha.Context,
     sm4_gcm: sm4.GcmContext,
     sm4_ccm: sm4.Ccm,
 
@@ -59,6 +60,7 @@ const PreparedAead = union(enum) {
             .aes_gcm => |*context| context.deinit(),
             .aes_ccm => |*context| context.deinit(),
             .aes_ccm_8 => |*context| context.deinit(),
+            .chacha => |*context| context.deinit(),
             .sm4_gcm => |*context| context.deinit(),
             .sm4_ccm => |*context| context.deinit(),
         }
@@ -130,6 +132,7 @@ pub const Keys = struct {
                 var value = traffic_secret.sha256() catch return error.HashMismatch;
                 defer std.crypto.secureZero(u8, &value);
                 deriveSha256KeyAndIv(32, &keys, &value);
+                keys.prepared = .{ .chacha = prepared_chacha.Context.init(keys.key) };
             },
             .sm4_gcm_sm3 => {
                 var value = traffic_secret.sm3() catch return error.HashMismatch;
@@ -244,28 +247,59 @@ pub const Keys = struct {
             @intCast(ciphertext_len + suite_tag_len),
             .big,
         );
-        var inner: [max_inner_plaintext_len]u8 = undefined;
-        defer std.crypto.secureZero(u8, inner[0..ciphertext_len]);
-        @memcpy(inner[0..plaintext.len], plaintext);
-        inner[plaintext.len] = inner_type;
-        @memset(inner[plaintext.len + 1 .. ciphertext_len], 0);
         const nonce = recordNonce(self.iv, sequence_number);
         const ciphertext = record[header_len..][0..ciphertext_len];
         const tag = record[header_len + ciphertext_len ..][0..suite_tag_len];
+        const trailer_len = 1 + padding_len;
+        const can_zero_copy = trailer_len <= 256 and
+            (ciphertext.ptr == plaintext.ptr or !slicesOverlap(ciphertext, plaintext));
+
+        if (can_zero_copy) {
+            switch (self.suite) {
+                .aes_128_gcm_sha256, .aes_256_gcm_sha384 => switch (self.prepared) {
+                    .aes_gcm => |*context| {
+                        var trailer: [256]u8 = undefined;
+                        trailer[0] = inner_type;
+                        if (padding_len > 0) @memset(trailer[1..trailer_len], 0);
+                        context.encryptWithTrailer(
+                            ciphertext,
+                            tag[0..16],
+                            plaintext,
+                            trailer[0..trailer_len],
+                            record[0..header_len],
+                            nonce,
+                        );
+                        return record_len;
+                    },
+                    else => {},
+                },
+                else => {},
+            }
+        }
+
+        // Stage inner plaintext directly into the record payload buffer and
+        // encrypt in place, avoiding a 16.6 KiB stack buffer and trailing wipe.
+        if (ciphertext.ptr != plaintext.ptr) {
+            @memmove(ciphertext[0..plaintext.len], plaintext);
+        }
+        ciphertext[plaintext.len] = inner_type;
+        if (padding_len > 0) {
+            @memset(ciphertext[plaintext.len + 1 .. ciphertext_len], 0);
+        }
         switch (self.suite) {
             .aes_128_gcm_sha256 => {
                 switch (self.prepared) {
                     .aes_gcm => |*context| context.encrypt(
                         ciphertext,
                         tag[0..16],
-                        inner[0..ciphertext_len],
+                        ciphertext,
                         record[0..header_len],
                         nonce,
                     ),
                     else => Aes128Gcm.encrypt(
                         ciphertext,
                         tag[0..16],
-                        inner[0..ciphertext_len],
+                        ciphertext,
                         record[0..header_len],
                         nonce,
                         self.key[0..Aes128Gcm.key_length].*,
@@ -277,14 +311,14 @@ pub const Keys = struct {
                     .aes_gcm => |*context| context.encrypt(
                         ciphertext,
                         tag[0..16],
-                        inner[0..ciphertext_len],
+                        ciphertext,
                         record[0..header_len],
                         nonce,
                     ),
                     else => Aes256Gcm.encrypt(
                         ciphertext,
                         tag[0..16],
-                        inner[0..ciphertext_len],
+                        ciphertext,
                         record[0..header_len],
                         nonce,
                         self.key,
@@ -295,14 +329,14 @@ pub const Keys = struct {
                 .aes_ccm => |*context| context.encrypt(
                     ciphertext,
                     tag[0..16],
-                    inner[0..ciphertext_len],
+                    ciphertext,
                     record[0..header_len],
                     nonce,
                 ),
                 else => aes_ccm.encrypt(
                     ciphertext,
                     tag[0..16],
-                    inner[0..ciphertext_len],
+                    ciphertext,
                     record[0..header_len],
                     nonce,
                     self.key[0..aes_ccm.Aes128Ccm.key_length].*,
@@ -312,49 +346,58 @@ pub const Keys = struct {
                 .aes_ccm_8 => |*context| context.encrypt(
                     ciphertext,
                     tag[0..8],
-                    inner[0..ciphertext_len],
+                    ciphertext,
                     record[0..header_len],
                     nonce,
                 ),
                 else => aes_ccm.Aes128Ccm8.encryptOneShot(
                     ciphertext,
                     tag[0..8],
-                    inner[0..ciphertext_len],
+                    ciphertext,
                     record[0..header_len],
                     nonce,
                     self.key[0..aes_ccm.Aes128Ccm8.key_length].*,
                 ),
             },
-            .chacha20_poly1305_sha256 => prepared_chacha.encrypt(
-                ciphertext,
-                tag[0..16],
-                inner[0..ciphertext_len],
-                record[0..header_len],
-                nonce,
-                self.key,
-            ),
+            .chacha20_poly1305_sha256 => switch (self.prepared) {
+                .chacha => |*context| context.encrypt(
+                    ciphertext,
+                    tag[0..16],
+                    ciphertext,
+                    record[0..header_len],
+                    nonce,
+                ),
+                else => prepared_chacha.encrypt(
+                    ciphertext,
+                    tag[0..16],
+                    ciphertext,
+                    record[0..header_len],
+                    nonce,
+                    self.key,
+                ),
+            },
             .sm4_gcm_sm3 => switch (self.prepared) {
                 .sm4_gcm => |*context| context.encrypt(
                     ciphertext,
                     tag[0..16],
-                    inner[0..ciphertext_len],
+                    ciphertext,
                     record[0..header_len],
                     nonce,
                 ),
-                else => sm4.Gcm.encrypt(ciphertext, tag[0..16], inner[0..ciphertext_len], record[0..header_len], nonce, self.key[0..16].*),
+                else => sm4.Gcm.encrypt(ciphertext, tag[0..16], ciphertext, record[0..header_len], nonce, self.key[0..16].*),
             },
             .sm4_ccm_sm3 => switch (self.prepared) {
                 .sm4_ccm => |*context| context.encrypt(
                     ciphertext,
                     tag[0..16],
-                    inner[0..ciphertext_len],
+                    ciphertext,
                     record[0..header_len],
                     nonce,
                 ),
                 else => sm4.Ccm.encryptOneShot(
                     ciphertext,
                     tag[0..16],
-                    inner[0..ciphertext_len],
+                    ciphertext,
                     record[0..header_len],
                     nonce,
                     self.key[0..sm4.Ccm.key_length].*,
@@ -466,14 +509,23 @@ pub const Keys = struct {
                     ) catch return error.AuthenticationFailed,
                 }
             },
-            .chacha20_poly1305_sha256 => prepared_chacha.decrypt(
-                plaintext[0..ciphertext_len],
-                ciphertext,
-                tag[0..16].*,
-                record[0..header_len],
-                nonce,
-                self.key,
-            ) catch return error.AuthenticationFailed,
+            .chacha20_poly1305_sha256 => switch (self.prepared) {
+                .chacha => |*context| context.decrypt(
+                    plaintext[0..ciphertext_len],
+                    ciphertext,
+                    tag[0..16].*,
+                    record[0..header_len],
+                    nonce,
+                ) catch return error.AuthenticationFailed,
+                else => prepared_chacha.decrypt(
+                    plaintext[0..ciphertext_len],
+                    ciphertext,
+                    tag[0..16].*,
+                    record[0..header_len],
+                    nonce,
+                    self.key,
+                ) catch return error.AuthenticationFailed,
+            },
             .sm4_gcm_sm3 => switch (self.prepared) {
                 .sm4_gcm => |*context| context.decrypt(
                     plaintext[0..ciphertext_len],
@@ -532,6 +584,15 @@ fn validInnerType(value: u8) bool {
     return value == content_type_application_data or
         value == content_type_handshake or
         value == content_type_alert;
+}
+
+inline fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const a_end = a_start + a.len;
+    const b_start = @intFromPtr(b.ptr);
+    const b_end = b_start + b.len;
+    return a_start < b_end and b_start < a_end;
 }
 
 test "TLS 1.3 records round-trip and authenticate headers" {
@@ -649,4 +710,53 @@ test "TLS 1.3 record padding enforces RFC ciphertext limits" {
             &encoded,
         ),
     );
+}
+
+test "TLS 1.3 records support in-place sealing and large padding across all suites" {
+    inline for ([_]cipher_suite.Suite{
+        .aes_128_gcm_sha256,
+        .aes_256_gcm_sha384,
+        .aes_128_ccm_sha256,
+        .aes_128_ccm_8_sha256,
+        .chacha20_poly1305_sha256,
+        .sm4_gcm_sm3,
+        .sm4_ccm_sm3,
+    }) |suite| {
+        const tls_secret = switch (suite.hash()) {
+            .sha256 => secret.Secret.fromSha256([_]u8{0x72} ** 32),
+            .sha384 => secret.Secret.fromSha384([_]u8{0x73} ** 48),
+            .sm3 => secret.Secret.fromSm3([_]u8{0x74} ** 32),
+        };
+        var keys = try Keys.derive(suite, tls_secret);
+        defer keys.deinit();
+
+        const message = "in-place and large-padding payload!";
+        // 1) Exact in-place sealing: plaintext aliases record[header_len..].
+        var inplace_record: [header_len + message.len + 1 + 16 + tag_len]u8 = undefined;
+        @memcpy(inplace_record[header_len..][0..message.len], message);
+        const inplace_len = try keys.sealPadded(
+            21,
+            content_type_application_data,
+            inplace_record[header_len..][0..message.len],
+            16,
+            &inplace_record,
+        );
+        var opened: [1024]u8 = undefined;
+        const parsed_inplace = try keys.open(21, inplace_record[0..inplace_len], &opened);
+        try std.testing.expectEqual(content_type_application_data, parsed_inplace.content_type);
+        try std.testing.expectEqualStrings(message, opened[0..parsed_inplace.len]);
+
+        // 2) Large padding (> 255 bytes) exercising the non-trailer fallback.
+        var padded_record: [header_len + message.len + 1 + 512 + tag_len]u8 = undefined;
+        const padded_len = try keys.sealPadded(
+            22,
+            content_type_application_data,
+            message,
+            512,
+            &padded_record,
+        );
+        const parsed_padded = try keys.open(22, padded_record[0..padded_len], &opened);
+        try std.testing.expectEqual(content_type_application_data, parsed_padded.content_type);
+        try std.testing.expectEqualStrings(message, opened[0..parsed_padded.len]);
+    }
 }
